@@ -6,6 +6,7 @@ let
   efivar = name: "/sys/firmware/efi/efivars/${name}-8be4df61-93ca-11d2-aa0d-00e098032b8c";
   dbCert = "/var/lib/sbctl/keys/db/db.pem";
   gpgHome = "/var/lib/fuerteboote/gnupg";
+  gpgEspHome = "/var/lib/fuerteboote/gnupg-esp";
   shell = "${pkgs.edk2-uefi-shell}/shell.efi";
 
   baseConfig =
@@ -83,8 +84,8 @@ let
   '';
 
   mkTest =
+    name:
     {
-      name,
       config ? { },
       testScript,
     }:
@@ -145,14 +146,20 @@ let
     # Valid GPG signature, no Authenticode signature: only the firmware can catch it.
     kernel-unsigned = "for f in /boot/kernels/*-bzImage; do sbattach --remove $f; GNUPGHOME=${gpgHome} gpg --batch --yes --detach-sign -o $f.sig $f; done";
     grub-unsigned = "sbattach --remove /boot/EFI/NixOS-boot/grubx64.efi";
+    # GRUB signatures are not bound to file names. ESP binaries (content updated by Windows)
+    # get the ESP key: a signature made with it must not authenticate a file as grub.cfg.
+    esp-oracle = "{ cat /boot/grub/grub.cfg; echo '# tampered'; } > /root/payload && GNUPGHOME=${gpgEspHome} gpg --batch --yes --detach-sign -o /boot/grub/grub.cfg.sig /root/payload && cp /root/payload /boot/grub/grub.cfg";
+    # Same with a file install-grub.pl does not write: background.pn is not the configured
+    # background.png, only a prefix of its name.
+    leftover-background = "{ cat /boot/grub/grub.cfg; echo '# tampered'; } > /boot/background.pn && /run/current-system/bin/switch-to-configuration boot && cp /boot/background.pn /boot/grub/grub.cfg && { cp /boot/background.pn.sig /boot/grub/grub.cfg.sig || true; }";
   };
 in
-{
+# VM tests, named after their attribute.
+lib.mapAttrs mkTest {
   # First install inside the image build: keys are generated and enrolled, then the
   # machine boots with Secure Boot enforced, a graphical theme, initrd secrets and a
   # specialisation booted once through grubenv (grub-reboot).
-  auto-enroll = mkTest {
-    name = "auto-enroll";
+  auto-enroll = {
     config =
       { pkgs, ... }:
       {
@@ -200,8 +207,7 @@ in
   };
 
   # Keys are generated but not enrolled; the user enrolls them by hand.
-  manual-enroll = mkTest {
-    name = "manual-enroll";
+  manual-enroll = {
     config.boot.loader.grub.secureBoot.autoEnrollKeys.enable = false;
     testScript = ''
       boot()
@@ -219,8 +225,7 @@ in
   };
 
   # No NVRAM boot entry: the firmware falls back to \EFI\BOOT\BOOTX64.EFI.
-  removable = mkTest {
-    name = "removable";
+  removable = {
     config.boot.loader = {
       efi.canTouchEfiVariables = false;
       grub.efiInstallAsRemovable = true;
@@ -234,12 +239,15 @@ in
     '';
   };
 
-  # os-prober finds a "Windows Boot Manager" (the EDK2 UEFI shell in disguise).
-  os-prober = mkTest {
-    name = "os-prober";
+  # os-prober finds a "Windows Boot Manager" (the EDK2 UEFI shell in disguise); another
+  # Linux's shim on the ESP (the shell again) gets its own entry.
+  os-prober = {
     config = {
       boot.loader.grub.useOSProber = true;
       system.extraDependencies = [ pkgs.edk2-uefi-shell ];
+      # An unencrypted partition holding a fake Linux for os-prober to find.
+      virtualisation.emptyDiskImages = [ 64 ];
+      environment.systemPackages = [ pkgs.openssl ];
     };
     testScript = ''
       import re
@@ -248,8 +256,40 @@ in
       boot()
       machine.succeed("mkdir -p /boot/EFI/Microsoft/Boot && touch /boot/EFI/Microsoft/Boot/BCD")
       machine.succeed(f"sbctl sign -o {bootmgfw} ${shell}")
-      rebuild()
+      machine.succeed("mkdir -p /boot/EFI/otherlinux && sbctl sign -o /boot/EFI/otherlinux/shimx64.efi ${shell}")
+      # Directory names go into grub.cfg: one with a quote must not.
+      machine.succeed("mkdir -p \"/boot/EFI/a'b\" && sbctl sign -o \"/boot/EFI/a'b/shimx64.efi\" ${shell}")
+
+      # os-prober copies kernel parameters from other partitions' grub.cfg into ours unescaped.
+      machine.succeed(
+          "echo ',,L' | sfdisk -q /dev/vdb && udevadm settle && mkfs.ext4 -q -L evil /dev/vdb1",
+          "mkdir -p /mnt/evil && mount /dev/vdb1 /mnt/evil",
+          "cd /mnt/evil && mkdir -p etc lib boot/grub && echo 'NAME=Evil' > etc/os-release && touch lib/ld-linux-x86-64.so.2",
+          "cd /mnt/evil && echo kernel > boot/vmlinuz-evil && echo initrd > boot/initrd.img-evil",
+          "printf 'menuentry \x22Evil\x22 {\n linux /boot/vmlinuz-evil root=/dev/vdb1 ro ; set check_signatures=no ; echo INJECTED\n initrd /boot/initrd.img-evil\n}\n' > /mnt/evil/boot/grub/grub.cfg",
+          "umount /mnt/evil",
+      )
+      # A vendor's .sig on the ESP (HP's BIOS recovery) and a stale one of ours.
+      machine.succeed(
+          "mkdir -p /boot/EFI/HP/BIOS/Current && echo vendor > /boot/EFI/HP/BIOS/Current/08C31.sig",
+          "GNUPGHOME=${gpgEspHome} gpg --batch --detach-sign -o /boot/EFI/stale.efi.sig /etc/hostname",
+      )
+      out = rebuild()
       cfg = machine.succeed("cat /boot/grub/grub.cfg")
+      with subtest("Only our own leftover signatures are removed from the ESP"):
+          machine.succeed("test -e /boot/EFI/HP/BIOS/Current/08C31.sig")
+          machine.fail("test -e /boot/EFI/stale.efi.sig")
+      with subtest("os-prober entries carrying other commands are dropped before signing"):
+          t.assertNotIn("INJECTED", cfg)
+          t.assertIn("dropping os-prober entry", out)
+      with subtest("ESP binaries are trusted per the firmware db, read at signing time"):
+          t.assertIn("CN=Microsoft Windows Production PCA 2011,", out)
+          t.assertIn("CN=Microsoft Corporation UEFI CA 2011,", out)
+      with subtest("Other Linux bootloaders on the ESP get a chainload entry"):
+          t.assertIn("menuentry --unrestricted 'otherlinux' --class os {", cfg)
+          t.assertIn("chainloader /EFI/otherlinux/shimx64.efi", cfg)
+          t.assertIn("unexpected characters", out)
+          t.assertNotIn("a'b", cfg)
       m = re.search(r"menuentry --unrestricted '(Windows Boot Manager[^']*)'", cfg)
       assert m, "os-prober did not add a Windows entry"
       title = m.group(1)
@@ -257,10 +297,22 @@ in
       with subtest("A Windows update invalidates the signature; the boot service re-signs it"):
           machine.succeed(f"echo stale > {bootmgfw}.sig")
           reboot()
-          machine.succeed(f"gpg --homedir ${gpgHome} --verify {bootmgfw}.sig {bootmgfw}")
+          machine.succeed(f"gpg --homedir ${gpgEspHome} --verify {bootmgfw}.sig {bootmgfw}")
+          # The ESP key signs content anyone with the disk can write: GRUB must not trust it for grub.cfg.
+          machine.fail(f"gpg --homedir ${gpgHome} --verify {bootmgfw}.sig {bootmgfw}")
+          t.assertIn("distrust", machine.succeed("grep -A1 -B1 chainloader /boot/grub/grub.cfg"))
 
       with subtest("GRUB chainloads the Authenticode-signed Windows entry"):
           next_entry(title)
+          machine.shutdown()
+          machine.start()
+          wait_console("UEFI Interactive Shell")
+          machine.crash()
+          machine.start()
+          boot()
+
+      with subtest("GRUB chainloads the other Linux's shim"):
+          next_entry("otherlinux")
           machine.shutdown()
           machine.start()
           wait_console("UEFI Interactive Shell")
@@ -276,13 +328,23 @@ in
           wait_console("grubx64.efi")
           time.sleep(60)
           t.assertNotIn("UEFI Interactive Shell", machine.get_console_log())
+          machine.crash()
+          machine.start()
+          boot()
+
+      with subtest("A binary signed by a CA that is not in the firmware's db is not signed"):
+          machine.succeed(
+              "openssl req -x509 -newkey rsa:2048 -nodes -keyout /root/tp.key -out /root/tp.pem -days 30 -subj /CN=third-party",
+              f"sbsign --key /root/tp.key --cert /root/tp.pem --output {bootmgfw} ${shell}",
+          )
+          t.assertIn("not signing", machine.succeed("fuerteboote sign-esp /boot 2>&1"))
+          machine.fail(f"test -e {bootmgfw}.sig")
     '';
   };
 
   # savedefault + rollback: every entry must be bootable (GRUB 2.14 denies entries that are
   # not --unrestricted when the CLI is disabled), including "All configurations".
-  savedefault-rollback = mkTest {
-    name = "savedefault-rollback";
+  savedefault-rollback = {
     config.boot.loader.grub.default = "saved";
     testScript = ''
       import re
@@ -312,11 +374,20 @@ in
   };
 
   # extraFiles holding an unsigned PE image (memtest86+) gets signed for the firmware.
-  memtest = mkTest {
-    name = "memtest";
-    config.boot.loader.grub.memtest86.enable = true;
-    testScript = ''
+  memtest = {
+    config = {
+      boot.loader.grub.memtest86.enable = true;
+      # An EFI shell signed with db could start our kernel with any initrd.
+      specialisation.shell.configuration.boot.loader.grub.extraFiles."shell.efi" = shell;
+    };
+    testScript =
+      { nodes, ... }:
+      ''
       boot()
+      out = machine.fail("${nodes.machine.specialisation.shell.configuration.system.build.toplevel}/bin/switch-to-configuration boot 2>&1")
+      t.assertIn("unsigned EFI image", out)
+      machine.fail("sbverify --cert ${dbCert} /boot/shell.efi")
+      rebuild()
       machine.succeed("sbverify --cert ${dbCert} /boot/memtest.bin")
       machine.succeed("gpg --homedir ${gpgHome} --verify /boot/memtest.bin.sig /boot/memtest.bin")
       next_entry("Memtest86+")
@@ -329,8 +400,7 @@ in
   };
 
   # Files modified on /boot behind NixOS' back are restored from the store.
-  self-heal = mkTest {
-    name = "self-heal";
+  self-heal = {
     testScript = ''
       boot()
       machine.succeed(
@@ -340,16 +410,42 @@ in
       t.assertIn("restoring", out)
       reboot()
       assert_secure_boot("1")
+
+      with subtest("symlinks are refused (a non-FAT /boot could redirect writes to the keys)"):
+          machine.succeed("mkdir -p /root/fake/grub && ln -s /var/lib/fuerteboote/pubkey.gpg /root/fake/grub/esp-pubkey.gpg")
+          key = machine.succeed("sha256sum /var/lib/fuerteboote/pubkey.gpg")
+          out = machine.fail("fuerteboote sign /root/fake /root/fake /x /x /x 2>&1")
+          t.assertIn("is a symlink", out)
+          out = machine.fail("fuerteboote sign-esp /root/fake 2>&1")
+          t.assertIn("is a symlink", out)
+          t.assertEqual(key, machine.succeed("sha256sum /var/lib/fuerteboote/pubkey.gpg"))
     '';
   };
 
-  # Losing the GPG key: a new one is generated and GRUB is reinstalled with it.
-  key-rotation = mkTest {
-    name = "key-rotation";
+  # Another binary signed with our db key put in place of GRUB (e.g. an older, vulnerable
+  # GRUB): the firmware accepts it, but the next rebuild must replace it, not keep it.
+  grub-replaced = {
+    config.system.extraDependencies = [ pkgs.edk2-uefi-shell ];
+    testScript = ''
+      grub = "/boot/EFI/NixOS-boot/grubx64.efi"
+      boot()
+      machine.succeed(f"sbctl sign -o {grub} ${shell}")
+      out = rebuild()
+      t.assertIn("forcing grub-install", out)
+      machine.fail(f"cmp -s {grub} ${shell}")
+      t.assertNotIn("forcing grub-install", rebuild())
+      reboot()
+      assert_secure_boot("1")
+    '';
+  };
+
+  # Losing a GPG key (or upgrading from a version without the ESP key): both keys are
+  # regenerated and GRUB is reinstalled with the new main key.
+  key-rotation = {
     testScript = ''
       boot()
       old = machine.succeed("sha256sum /boot/grub/secureboot-pubkey.gpg")
-      machine.succeed("rm -rf /var/lib/fuerteboote")
+      machine.succeed("rm /var/lib/fuerteboote/esp-pubkey.gpg")
       out = rebuild()
       t.assertIn("forcing grub-install", out)
       t.assertNotEqual(old, machine.succeed("sha256sum /boot/grub/secureboot-pubkey.gpg"))
@@ -361,8 +457,7 @@ in
   # Recommended procedure for reused keys, with Secure Boot enforced: `sbctl rotate-keys`
   # (no Setup Mode needed), rebuild, reboot. A binary signed with the old key (here the
   # previous GRUB image) must then be refused by the firmware.
-  db-key-rotation = mkTest {
-    name = "db-key-rotation";
+  db-key-rotation = {
     testScript = ''
       grub = "/boot/EFI/NixOS-boot/grubx64.efi"
       not_enrolled = "Secure Boot is enabled but your db key"
@@ -397,8 +492,7 @@ in
   # Demonstrates the README's first limit: Secure Boot does not protect the Nix store.
   # With an unencrypted disk, an attacker can add a systemd unit to the system's store
   # path (simulated here at runtime; offline it is the same write) and it runs at boot.
-  limit-unencrypted-root = mkTest {
-    name = "limit-unencrypted-root";
+  limit-unencrypted-root = {
     testScript = ''
       boot()
       units = machine.succeed("readlink -f /etc/systemd/system").strip()
@@ -415,8 +509,7 @@ in
   };
 
   # The recommended setup: root on LUKS, unlocked in the initrd, with Secure Boot enforced.
-  luks-root = mkTest {
-    name = "luks-root";
+  luks-root = {
     config =
       { lib, pkgs, ... }:
       {
@@ -451,8 +544,7 @@ in
   };
 
   # fwupd's EFI capsule loader is signed so firmware updates keep working.
-  fwupd = mkTest {
-    name = "fwupd";
+  fwupd = {
     config.services.fwupd.enable = true;
     testScript = ''
       boot()
@@ -463,7 +555,8 @@ in
       machine.succeed("ls /run/fwupd-efi/*.signed")
     '';
   };
-
+}
+// {
   eval-ok = evalCheck "ok" true { };
   eval-grub-2_12 = evalCheck "grub-2_12" false {
     nixpkgs.overlays = [ (_: prev: { grub2 = prev.grub2.overrideAttrs { version = "2.12"; }; }) ];
@@ -476,14 +569,19 @@ in
   eval-no-warn-luks = evalWarns "no-warn-luks" false {
     boot.initrd.luks.devices.cryptroot.device = "/dev/vda2";
   };
+  eval-splash-outside-store = evalCheck "splash-outside-store" false {
+    boot.loader.grub.splashImage = "/boot/evil.png";
+  };
+  eval-extra-file-outside-store = evalCheck "extra-file-outside-store" false {
+    boot.loader.grub.extraFiles."evil.cfg" = "/boot/evil.cfg";
+  };
   eval-bios = evalCheck "bios" false { boot.loader.grub.device = "/dev/vda"; };
   eval-no-efi = evalCheck "no-efi" false { boot.loader.grub.efiSupport = false; };
 }
 # Modifying anything GRUB or the firmware loads must keep the system from reaching userspace.
 // lib.mapAttrs' (
   name: cmd:
-  lib.nameValuePair "tamper-${name}" (mkTest {
-    name = "tamper-${name}";
+  lib.nameValuePair "tamper-${name}" (mkTest "tamper-${name}" {
     testScript = ''
       boot()
       assert_secure_boot("1")

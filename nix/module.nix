@@ -76,6 +76,7 @@ let
     runtimeInputs = with pkgs; [
       coreutils
       diffutils
+      efitools
       findutils
       gnugrep
       gnupg
@@ -83,6 +84,7 @@ let
       openssl
       sbctl
       sbsigntool
+      util-linux
     ];
     text = builtins.readFile ./fuerteboote.sh;
   };
@@ -103,6 +105,19 @@ in
         bootloader installation if none exist. This does not enroll them in the
         firmware; see {option}`boot.loader.grub.secureBoot.autoEnrollKeys.enable`
         or run {command}`sbctl enroll-keys --microsoft` yourself in Setup Mode.
+      '';
+    };
+
+    firmwareSignedExtraFiles = mkOption {
+      type = types.listOf types.str;
+      default = lib.optional cfg.memtest86.enable "memtest.bin";
+      defaultText = lib.literalExpression ''lib.optional config.boot.loader.grub.memtest86.enable "memtest.bin"'';
+      example = [ "memtest.bin" ];
+      description = ''
+        Names in {option}`boot.loader.grub.extraFiles` whose unsigned EFI images are signed
+        with your db key so the firmware runs them. Any other unsigned EFI image in
+        `extraFiles` is refused: a db-signed tool such as an EFI shell can start your
+        kernel with an initrd of its choice and bypass Secure Boot.
       '';
     };
 
@@ -161,6 +176,19 @@ in
           ];
         message = "boot.loader.grub.secureBoot: do not set check_signatures in the GRUB configuration, it would disable signature checks.";
       }
+      {
+        # install-grub.pl copies these at every rebuild and we sign the copy with the main
+        # key: a source outside the store (e.g. "/boot/x.png") is a signing oracle.
+        assertion = lib.all (v: v == null || lib.isPath v || lib.hasPrefix builtins.storeDir (toString v)) (
+          [
+            cfg.splashImage
+            cfg.font
+            cfg.theme
+          ]
+          ++ lib.attrValues cfg.extraFiles
+        );
+        message = "boot.loader.grub.secureBoot: splashImage, font, theme and extraFiles must be Nix paths or store paths, not strings pointing outside the Nix store.";
+      }
     ];
 
     # Secure Boot only protects /boot: an unencrypted root lets anyone with the disk
@@ -198,7 +226,11 @@ in
     '';
 
     boot.loader.grub.extraInstallCommands = lib.concatMapStrings (b: ''
-      GSB_EXTRA_FILES=${lib.escapeShellArg (lib.concatStringsSep "\n" (lib.attrNames cfg.extraFiles))} \
+      GSB_OTHER_EFI=${lib.optionalString cfg.useOSProber "1"} \
+      GSB_SIGN_PE=${lib.escapeShellArg (lib.concatStringsSep "\n" sb.firmwareSignedExtraFiles)} \
+      GSB_EXTRA_FILES=${
+        lib.escapeShellArg (lib.concatStringsSep "\n" (lib.mapAttrsToList (n: v: "${n}\t${v}") cfg.extraFiles))
+      } \
         ${lib.getExe tool} sign ${
           lib.escapeShellArgs [
             b.path
@@ -220,7 +252,7 @@ in
       description = "Re-sign EFI binaries on the ESP for GRUB Secure Boot";
       wantedBy = [ "multi-user.target" ];
       after = [ "local-fs.target" ];
-      unitConfig.ConditionPathExists = "${state}/pubkey.gpg";
+      unitConfig.ConditionPathExists = "${state}/esp-pubkey.gpg";
       serviceConfig.Type = "oneshot";
       script = lib.concatMapStrings (b: "${lib.getExe tool} sign-esp ${lib.escapeShellArg b.esp}\n") boots;
     };
