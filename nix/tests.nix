@@ -26,8 +26,68 @@ let
   gpgEspHome = "/var/lib/fuerteboote/gnupg-esp";
   shell = "${pkgs.edk2-uefi-shell}/shell.efi";
 
+  # A disk with the bootloader installed, but without the Nix store: the VM mounts the host's.
+  # nixpkgs' own image holds a copy of the whole system, several GB written per image. Nothing
+  # that GRUB or the firmware reads is in the store (copyKernels), so the tests lose nothing.
+  bootImage =
+    { config, pkgs, ... }:
+    let
+      inherit (config.virtualisation.efi) OVMF;
+      inherit (config.system.build) toplevel;
+    in
+    pkgs.vmTools.runInLinuxVM (
+      pkgs.runCommand "fuerteboote-disk-image"
+        {
+          nativeBuildInputs = with pkgs; [
+            dosfstools
+            e2fsprogs
+            gptfdisk
+            nixos-enter
+            util-linux
+          ];
+          memSize = 1024;
+          preVM = ''
+            mkdir -p $out
+            diskImage=$out/nixos.qcow2
+            ${pkgs.qemu-utils}/bin/qemu-img create -f qcow2 $diskImage 4G
+            efiVars=$out/efi-vars.fd
+            install -m 644 ${OVMF.variables} $efiVars
+          '';
+          QEMU_OPTS = toString [
+            "-smp 2"
+            "-machine q35,smm=on"
+            "-global driver=cfi.pflash01,property=secure,value=on"
+            "-drive if=pflash,format=raw,unit=0,readonly=on,file=${OVMF.firmware}"
+            "-drive if=pflash,format=raw,unit=1,file=$efiVars"
+          ];
+        }
+        ''
+          sgdisk --new=1:8M:256M --typecode=1:EF00 --new=2:0:0 --typecode=2:8300 /dev/vda
+          partx --update /dev/vda
+          mkfs.vfat -n ESP /dev/vda1
+          mkfs.ext4 -q -L nixos /dev/vda2
+          mkdir -p /mnt /dev/block
+          # Lets the installer find the ESP without udev.
+          ln -s /dev/vda1 /dev/block/254:1
+          mount /dev/vda2 /mnt
+          mkdir -p /mnt/{boot,etc,nix/store,nix/var/nix/profiles}
+          mount /dev/vda1 /mnt/boot
+          mount --bind /nix/store /mnt/nix/store
+          mount -t efivarfs efivarfs /sys/firmware/efi/efivars
+          touch /mnt/etc/NIXOS
+          ln -s ${toplevel} /mnt/nix/var/nix/profiles/system-1-link
+          ln -s system-1-link /mnt/nix/var/nix/profiles/system
+          export HOME=$TMPDIR
+          # See sharedDirectories below.
+          mount -o remount,ro /tmp/xchg
+          NIXOS_INSTALL_BOOTLOADER=1 nixos-enter --root /mnt -- ${toplevel}/bin/switch-to-configuration boot
+          umount -R /mnt
+          mount -o remount,rw /tmp/xchg
+        ''
+    );
+
   baseConfig =
-    { pkgs, ... }:
+    { config, pkgs, ... }@args:
     {
       imports = [ module ];
       # The disks are thrown away: do not wait for the host to write them out. A guest crash
@@ -35,12 +95,33 @@ let
       options.virtualisation.qemu.drives = lib.mkOption {
         type = lib.types.listOf (lib.types.submodule { driveExtraOpts.cache = lib.mkForce "unsafe"; });
       };
+      options.system.build.bootImage = lib.mkOption { type = lib.types.package; };
       config = {
+        system.build.bootImage = bootImage args;
         virtualisation = {
           useBootLoader = true;
           useEFIBoot = true;
           cores = 2;
+          # Boot our image (see the prelude) instead of nixpkgs'.
+          useDefaultFilesystems = false;
+          efi.keepVariables = false;
+          efi.variables = "${config.system.build.bootImage}/efi-vars.fd";
+          mountHostNixStore = true;
+          # With a writable shared directory, every `sync` in the VM also flushes the host's
+          # whole disk: up to 25 s when several tests run at once.
+          sharedDirectories = {
+            xchg.writable = lib.mkForce false;
+            shared.writable = lib.mkForce false;
+          };
+          # On the disk, so that what a test writes to the store survives a reboot.
+          writableStoreUseTmpfs = false;
+          fileSystems."/" = {
+            device = config.virtualisation.rootDevice;
+            fsType = "ext4";
+          };
         };
+        # Off by default in VMs without nixpkgs' image.
+        system.switch.enable = true;
         # Not needed here, and waiting for a lease doubles the boot time.
         networking.useDHCP = false;
         documentation.enable = false;
@@ -72,9 +153,49 @@ let
       };
     };
 
-  prelude = ''
+  prelude = node: ''
+    import os
+    import shutil
+    import subprocess
     import time
     from datetime import timedelta
+
+    def start_from(image, name):
+        """The next start uses a new disk on top of this image, which is left untouched."""
+        disk = machine.state_dir / f"{name}.qcow2"
+        subprocess.run(
+            ["${node.virtualisation.qemu.package}/bin/qemu-img", "create", "-q", "-f", "qcow2",
+             "-F", "qcow2", "-b", str(image), str(disk)],
+            check=True,
+        )
+        os.environ["NIX_DISK_IMAGE"] = str(disk)
+        return disk
+
+    disk = start_from("${node.system.build.bootImage}/nixos.qcow2", "machine")
+
+    # The firmware's variables too: a kernel panic is logged there, and slows down the next
+    # start by 20 s.
+    efi_vars = machine.state_dir / f"{machine.name}-efi-vars.fd"
+
+    snapshots = {}
+
+    def snapshot(name):
+        """Freeze the disk as it is; the VM goes on writing to a new layer on top of it."""
+        global disk
+        machine.succeed("sync")
+        layer = machine.state_dir / f"after-{name}.qcow2"
+        machine.send_monitor_command("stop")
+        print(machine.send_monitor_command(f"snapshot_blkdev drive1 {layer} qcow2"))
+        shutil.copy(efi_vars, efi_vars.with_suffix("." + name))
+        machine.send_monitor_command("cont")
+        assert layer.exists(), "no snapshot was taken"
+        snapshots[name] = disk
+        disk = layer
+
+    def restore(name):
+        crash()
+        start_from(snapshots[name], f"boot-{name}")
+        shutil.copy(efi_vars.with_suffix("." + name), efi_vars)
 
     def efi_byte(name):
         return machine.succeed(f"od -An -t u1 -j 4 -N 1 {name}").strip()
@@ -82,18 +203,34 @@ let
     def assert_secure_boot(expected):
         t.assertEqual(efi_byte("${efivar "SecureBoot"}"), expected)
 
-    boot_time = 0.0  # slowest complete boot
-    init_time = 0.0  # from the firmware starting GRUB to init, when seen
+    kernel_time = 0.0  # slowest start of the kernel, from the firmware starting GRUB
 
     def boot():
-        global boot_time
-        start = time.monotonic()
         machine.wait_for_unit("multi-user.target")
-        boot_time = max(boot_time, time.monotonic() - start)
+
+    def starts_kernel(limit=300.0):
+        """Start the VM; tell whether a kernel runs within this time of GRUB's start."""
+        global kernel_time
+        machine.start()
+        begin, grub = time.monotonic(), None
+        while grub is None or time.monotonic() - grub < limit:
+            # Look at the process first: what it printed before exiting must be seen.
+            stopped = machine.process is None or machine.process.poll() is not None
+            time.sleep(0.1)
+            console = machine.get_console_log()
+            if grub is None:
+                assert time.monotonic() - begin < 300, "the firmware started nothing"
+                if "BdsDxe: starting Boot" in console:
+                    grub = time.monotonic()
+            if grub and "Linux version" in console:
+                kernel_time = max(kernel_time, time.monotonic() - grub)
+                return True
+            assert not stopped, "the VM stopped by itself"
+        return False
 
     def reboot():
         machine.shutdown()
-        machine.start()
+        assert starts_kernel(), "the system does not boot"
         boot()
 
     def rebuild():
@@ -109,38 +246,49 @@ let
         # A kernel panic makes QEMU exit by itself.
         if machine.process and machine.process.poll() is not None:
             machine.wait_for_shutdown()
-        machine.crash()
+        try:
+            machine.crash()
+        except OSError:  # it exited in between
+            machine.wait_for_shutdown()
 
-    def reaches_userspace():
-        """Cold boot; tell whether an init runs once the firmware has started a boot image.
+    def assert_refused_silently():
+        """Cold boot; no kernel may start.
 
-        GRUB's errors are not on the serial console, so we look at the outcome. A rejected
-        initrd still lets the signed kernel start (and panic without a root fs); what must
-        never happen is running an init. A normal boot does it about a third of the way to
-        multi-user.target. We wait twice the slowest complete boot of this very VM, or five
-        times a normal start of init when a control measured it: slow machines wait longer.
-        The console log restarts empty with each start.
+        GRUB prints nothing when it refuses grub.cfg, so only a timed wait can show it: five
+        times what a normal start of the kernel took in this very VM. Slow machines wait
+        longer.
         """
-        global init_time
-        assert boot_time > 0, "boot() must run first, to know how long a boot takes"
+        assert kernel_time > 0, "a normal start must be measured first"
+        crash()
+        t.assertFalse(starts_kernel(max(8, 5 * kernel_time)), "a tampered file was accepted")
+
+    def assert_refused(expected, forbidden=("Linux version",)):
+        """Cold boot; the refusal must print all of this, and nothing forbidden.
+
+        The last message means that the firmware, GRUB or the kernel has given up, so there
+        is nothing to wait for after it. A machine broken for another reason does not print
+        them and fails the test. GRUB pauses for 10 s after some errors, unless a key is
+        pressed. In the menu, that key only starts the entry under test again.
+        """
         crash()
         machine.start()
-        wait_console("grubx64.efi|BOOTX64.EFI")
-        start = time.monotonic()
-        limit = max(10, 5 * init_time if init_time else 2 * boot_time)
-        while time.monotonic() - start < limit:
+        deadline = time.monotonic() + 300
+        while time.monotonic() < deadline:
             # Look at the process first: what it printed before exiting must be seen.
             stopped = machine.process is None or machine.process.poll() is not None
-            time.sleep(0.5)
-            if "as init process" in machine.get_console_log():
-                init_time = time.monotonic() - start
-                return True
-            if stopped:
-                break
-        return False
-
-    def assert_no_userspace():
-        t.assertFalse(reaches_userspace(), "tampered system ran userspace")
+            time.sleep(0.2)
+            console = machine.get_console_log()
+            for text in forbidden:
+                t.assertNotIn(text, console, "not refused, or not for the expected reason")
+            if all(text in console for text in expected):
+                return
+            assert not stopped, f"the VM stopped without printing: {expected}"
+            if "error: " in console:
+                try:
+                    machine.send_key("ret", log=False)
+                except OSError:  # it exited in between: seen at the next turn
+                    pass
+        raise AssertionError(f"not refused with: {expected}")
   '';
 
   mkTest =
@@ -158,10 +306,9 @@ let
         ];
       };
       testScript =
-        if builtins.isFunction testScript then
-          { nodes, ... }@args: prelude + testScript args
-        else
-          prelude + testScript;
+        { nodes, ... }@args:
+        prelude nodes.machine
+        + (if builtins.isFunction testScript then testScript args else testScript);
     };
 
   evalSystem =
@@ -204,8 +351,8 @@ let
       warns == shouldWarn
     ) "eval-${name}: expected warning = ${lib.boolToString shouldWarn}";
 
-  # Building a disk image writes several GB, more than running a test costs. Tests with the
-  # same configuration share one, so options that do not interact are enabled together.
+  # Building a disk image takes as long as a short test. Tests with the same configuration
+  # share one, so options that do not interact are enabled together.
   everything =
     { pkgs, ... }:
     {
@@ -258,6 +405,39 @@ let
     # Same with a file install-grub.pl does not write: background.pn is not the configured
     # background.png, only a prefix of its name.
     leftover-background = "{ cat /boot/grub/grub.cfg; echo '# tampered'; } > /boot/background.pn && /run/current-system/bin/switch-to-configuration boot && cp /boot/background.pn /boot/grub/grub.cfg && { cp /boot/background.pn.sig /boot/grub/grub.cfg.sig || true; }";
+  };
+
+  # What each attack must print, all of it. A grub.cfg that is refused prints nothing.
+  # GRUB wraps its messages at 80 columns: match short pieces.
+  firmwareRefusal.expected = [
+    "Access Denied"
+    "No bootable option or device was found"
+  ];
+  refusals = {
+    # GRUB still starts the signed kernel, without an initrd.
+    initrd = {
+      expected = [
+        "bad signature"
+        "Kernel panic"
+      ];
+      forbidden = [ "as init process" ];
+    };
+    module.expected = [
+      "bad signature"
+      "Rescue mode has been disabled"
+    ];
+    kernel-unsigned = {
+      expected = [
+        "linux_boot_image"
+        "Failed to boot both default and fallback entries"
+      ];
+      # The GPG signature is valid: only the firmware may refuse this kernel.
+      forbidden = [
+        "bad signature"
+        "Linux version"
+      ];
+    };
+    grub-unsigned = firmwareRefusal;
   };
 in
 # VM tests, named after their attribute.
@@ -408,29 +588,12 @@ lib.mapAttrs mkTest {
           machine.start()
           boot()
 
-      with subtest("GRUB chainloads the other Linux's shim"):
-          next_entry("otherlinux")
-          machine.shutdown()
-          machine.start()
-          wait_console("grubx64.efi")
-          start = time.monotonic()
-          wait_console("UEFI Interactive Shell")
-          chainload_time = time.monotonic() - start
-          machine.crash()
-          machine.start()
-          boot()
-
-      with subtest("An EFI binary not signed for the firmware is refused"):
-          machine.succeed(f"cp ${shell} {bootmgfw} && systemctl restart fuerteboote-esp.service")
-          next_entry(title)
-          machine.shutdown()
-          machine.start()
-          wait_console("grubx64.efi")
-          time.sleep(max(15, 5 * chainload_time))
-          t.assertNotIn("UEFI Interactive Shell", machine.get_console_log())
-          machine.crash()
-          machine.start()
-          boot()
+      # Prepare the disks of the two last cases, then cold boot each.
+      next_entry("otherlinux")
+      snapshot("otherlinux")
+      machine.succeed(f"cp ${shell} {bootmgfw} && systemctl restart fuerteboote-esp.service")
+      next_entry(title)
+      snapshot("unsigned")
 
       with subtest("A binary signed by a CA that is not in the firmware's db is not signed"):
           machine.succeed(
@@ -439,6 +602,15 @@ lib.mapAttrs mkTest {
           )
           t.assertIn("not signing", machine.succeed("fuerteboote sign-esp /boot 2>&1"))
           machine.fail(f"test -e {bootmgfw}.sig")
+
+      with subtest("GRUB chainloads the other Linux's shim"):
+          restore("otherlinux")
+          machine.start()
+          wait_console("UEFI Interactive Shell")
+
+      with subtest("An EFI binary not signed for the firmware is refused"):
+          restore("unsigned")
+          assert_refused(["bootmgfw.efi.sig'"], forbidden=["UEFI Interactive Shell"])
     '';
   };
 
@@ -520,7 +692,7 @@ lib.mapAttrs mkTest {
             assert_secure_boot("0")
             machine.succeed("fuerteboote check-enrolled")
             machine.succeed("echo '# modified' >> /boot/grub/grub.cfg && sync")
-            assert_no_userspace()
+            assert_refused_silently()
       '';
   };
 
@@ -557,7 +729,8 @@ lib.mapAttrs mkTest {
       out = rebuild()
       t.assertIn("forcing grub-install", out)
       machine.fail(f"cmp -s {grub} ${shell}")
-      t.assertNotIn("forcing grub-install", rebuild())
+      # The start of a rebuild; auto-enroll covers a complete one that changes nothing.
+      t.assertNotIn("forcing", machine.succeed(f"fuerteboote prepare /boot {grub} 2>&1"))
       reboot()
       assert_secure_boot("1")
     '';
@@ -588,14 +761,14 @@ lib.mapAttrs mkTest {
       boot()
       assert_secure_boot("1")
 
+      machine.succeed(f"cp {grub} /root/grub-old-key.efi")
       with subtest("Warn before rebooting when the db key is not enrolled"):
-          t.assertNotIn(not_enrolled, rebuild())
+          t.assertNotIn(not_enrolled, machine.succeed("fuerteboote check-enrolled 2>&1"))
           machine.succeed("mv /var/lib/sbctl /root/sbctl-enrolled && sbctl create-keys")
           t.assertIn(not_enrolled, rebuild())
           machine.succeed("rm -rf /var/lib/sbctl && mv /root/sbctl-enrolled /var/lib/sbctl")
-          t.assertNotIn(not_enrolled, rebuild())
+          t.assertNotIn(not_enrolled, machine.succeed("fuerteboote check-enrolled 2>&1"))
 
-      machine.succeed(f"cp {grub} /root/grub-old-key.efi")
       old = machine.succeed("cat ${dbCert}")
       print(machine.succeed("sbctl rotate-keys 2>&1"))
       t.assertNotEqual(old, machine.succeed("cat ${dbCert}"))
@@ -609,7 +782,7 @@ lib.mapAttrs mkTest {
 
       with subtest("A binary signed with the old key is refused"):
           machine.succeed(f"cp /root/grub-old-key.efi {grub}", "sync")
-          assert_no_userspace()
+          assert_refused(${builtins.toJSON firmwareRefusal.expected})
     '';
   };
 
@@ -620,7 +793,7 @@ lib.mapAttrs mkTest {
     testScript = ''
       boot()
       units = machine.succeed("readlink -f /etc/systemd/system").strip()
-      machine.succeed("mount -o remount,rw /nix/store")
+      machine.succeed("mount -o remount,bind,rw /nix/store")
       machine.succeed(
           f"printf '[Service]\nType=oneshot\nExecStart=/bin/sh -c \"echo STORE-TAMPERED > /dev/ttyS0\"\n' > {units}/evil.service",
           f"ln -s ../evil.service {units}/multi-user.target.wants/evil.service",
@@ -637,11 +810,7 @@ lib.mapAttrs mkTest {
     config =
       { lib, pkgs, ... }:
       {
-        virtualisation = {
-          emptyDiskImages = [ 512 ];
-          # Booting off the encrypted disk requires an available init script.
-          mountHostNixStore = true;
-        };
+        virtualisation.emptyDiskImages = [ 512 ];
         environment.systemPackages = [ pkgs.cryptsetup ];
         specialisation.boot-luks.configuration = {
           boot.initrd.luks.devices = lib.mkVMOverride { cryptroot.device = "/dev/vdb"; };
@@ -684,23 +853,13 @@ lib.mapAttrs mkTest {
   tamper = {
     testScript = ''
       import json
-      import subprocess
 
       attacks = json.loads(${builtins.toJSON (builtins.toJSON attacks)})
-
-      def copy(src, dst):
-          subprocess.run(["cp", "--sparse=always", src, dst], check=True)
-
-      def snapshot(name):
-          machine.succeed("sync")
-          machine.send_monitor_command("stop")
-          copy(disk, disk.with_suffix("." + name))
-          machine.send_monitor_command("cont")
+      refusals = json.loads(${builtins.toJSON (builtins.toJSON refusals)})
+      assert refusals.keys() <= attacks.keys(), "refusal of an unknown attack"
 
       boot()
       assert_secure_boot("1")
-      # Created by the first start.
-      disk = next(machine.state_dir.glob("*.qcow2"))
       esp = machine.succeed("findmnt -no SOURCE /boot").strip()
       machine.succeed(f"umount /boot && cat {esp} > /root/esp.img && mount {esp} /boot")
       snapshot("control")
@@ -714,15 +873,17 @@ lib.mapAttrs mkTest {
 
       # The same check must see an untouched system start, or it proves nothing.
       with subtest("control: the untouched disk boots"):
-          crash()
-          copy(disk.with_suffix(".control"), disk)
-          assert reaches_userspace(), "the untouched system did not boot"
+          restore("control")
+          assert starts_kernel(), "the untouched system did not boot"
+          wait_console("as init process")
 
       for name in attacks:
           with subtest(f"{name} is refused"):
-              crash()
-              copy(disk.with_suffix("." + name), disk)
-              assert_no_userspace()
+              restore(name)
+              if name in refusals:
+                  assert_refused(**refusals[name])
+              else:
+                  assert_refused_silently()
     '';
   };
 }

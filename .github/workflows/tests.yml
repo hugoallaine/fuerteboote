@@ -53,9 +53,6 @@ jobs:
         with:
           name: ${{ inputs.lock-artifact }}
 
-      - name: Free disk space
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-
       # https://github.blog/changelog/2024-04-02-github-actions-hardware-accelerated-android-virtualization-now-available/
       - name: Enable KVM
         run: |
@@ -69,4 +66,9 @@ jobs:
             system-features = nixos-test benchmark big-parallel kvm
 
       - name: ${{ matrix.check }}
-        run: nix build -L ".#checks.x86_64-linux.${{ matrix.check }}" ${{ needs.list.outputs.override }}
+        run: |
+          df -h /
+          nix build -L ".#checks.x86_64-linux.${{ matrix.check }}" ${{ needs.list.outputs.override }}
+      - name: Disk space left
+        if: always()
+        run: df -h /

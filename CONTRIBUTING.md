@@ -9,8 +9,11 @@ They need x86_64 Linux with Nix and KVM (`/dev/kvm`):
 
 ```sh
 nix build .#checks.x86_64-linux.self-heal -L   # one test
-nix flake check -L --max-jobs 3                # everything, about 10 minutes
+nix flake check -L --max-jobs 4                # everything, about 5 minutes
 ```
+
+A test that already passed is not run again; add `--rebuild` to `nix build` to force it (its
+disk image is still reused).
 
 CI runs all of them on nixos-unstable and on the latest stable NixOS, for every pull request
 that changes more than the documentation.

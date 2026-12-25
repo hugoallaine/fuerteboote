@@ -274,7 +274,7 @@ nixos-unstable, runs everything, commits the update only if all tests pass, and 
 issue otherwise. Pushing a `v*` tag runs both suites, then publishes a GitHub release.
 
 ```sh
-nix flake check -L --max-jobs 3                      # everything (each job writes several GB)
+nix flake check -L --max-jobs 4                      # everything (each test VM uses 2 cores and 1 GB of RAM)
 nix build .#checks.x86_64-linux.os-prober -L         # one test
 ```
 
