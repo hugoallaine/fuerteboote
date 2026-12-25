@@ -1,5 +1,6 @@
+# GitHub adds the private vulnerability report link by itself.
 blank_issues_enabled: true
 contact_links:
-  - name: Security vulnerability
-    url: https://github.com/hugoallaine/fuerteboote/security/advisories/new
-    about: Report vulnerabilities privately, never in a public issue.
+  - name: Question or idea
+    url: https://github.com/hugoallaine/fuerteboote/discussions
+    about: Ask and share in Discussions.
