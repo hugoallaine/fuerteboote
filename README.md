@@ -24,7 +24,7 @@ this module and try to break it. Report vulnerabilities privately (see
 | NixOS / nixpkgs | Any release shipping GRUB ≥ 2.14 (**NixOS ≥ 26.11**, **nixos-unstable**) | CI tests the latest stable NixOS and the nixos-unstable revision pinned in [`flake.lock`](flake.lock), updated when all tests pass. Older releases need GRUB from unstable (tested on 26.05, same `install-grub.pl`): `nixpkgs.overlays = [ (_: _: { grub2 = pkgs-unstable.grub2; }) ];` |
 | sbctl | 0.18 (tested) | Keys in `/var/lib/sbctl`. |
 | Platform | x86_64 UEFI (tested) | i386-efi and arm64-efi are wired but untested. BIOS boot is not supported. |
-| Real hardware | 1 x86_64 UEFI laptop (2026-11-09) | NixOS 26.05 + GRUB 2.14 from unstable, automatic enrollment with `--microsoft`, os-prober dual boot with Windows, minegrub-world-sel theme, older generations, `fwsetup` entry. |
+| Real hardware | 1 x86_64 UEFI laptop | NixOS 26.05 + GRUB 2.14 from unstable (2026-11-09): automatic enrollment with `--microsoft`, os-prober dual boot with Windows, minegrub-world-sel theme, older generations, `fwsetup` entry. NixOS 26.11 with its own GRUB (2026-12-25): boots with Secure Boot on. |
 
 ## Usage
 
@@ -65,6 +65,50 @@ display or unbootable.
 | `secureBoot.autoGenerateKeys` | `true` | Run `sbctl create-keys` on first install if no keys exist. Never enrolls. |
 | `secureBoot.autoEnrollKeys.enable` | `false` | Enroll on rebuild when the firmware is in Setup Mode. |
 | `secureBoot.autoEnrollKeys.extraArgs` | `[ "--microsoft" ]` | Passed to `sbctl enroll-keys`. |
+| `secureBoot.firmwareSignedExtraFiles` | `[ "memtest.bin" ]` if memtest86 is enabled, else `[ ]` | Unsigned EFI images of `extraFiles` to sign with your db key. Never list an EFI shell or a bootloader. |
+
+## Troubleshooting
+
+### It doesn't boot
+
+Keep a NixOS USB stick at hand. It is not signed, so turn Secure Boot off in the firmware
+to start it.
+
+**The firmware refuses GRUB** ("Security Violation", "Access Denied", or it skips straight
+to another OS): your key is not enrolled, or GRUB is not signed with it.
+
+1. Turn Secure Boot off in the firmware and boot NixOS.
+2. Run `sudo nixos-rebuild boot`. It signs GRUB and the kernels again.
+3. Enroll the keys (step 2 of [First activation](#first-activation)), then turn Secure
+   Boot back on.
+
+**GRUB starts but refuses a file** (`bad signature`, missing entries, no menu): something
+on `/boot` changed since the last rebuild. Turning Secure Boot off does **not** help, GRUB
+checks its own signatures anyway. If you did not change anything yourself, it may be
+tampering: do not type your disk passphrase on that machine before you know why.
+
+1. If the menu appears, try an older generation, then run `sudo nixos-rebuild boot`.
+2. Otherwise start the USB stick, unlock and mount your root on `/mnt` and the ESP on its
+   usual mount point (e.g. `/mnt/boot`), then reinstall and sign everything:
+
+   ```sh
+   sudo nixos-enter --root /mnt
+   NIXOS_INSTALL_BOOTLOADER=1 /nix/var/nix/profiles/system/bin/switch-to-configuration boot
+   ```
+
+   The USB procedure is not covered by the tests.
+
+**The kernel starts but the system does not**: this is not about signatures. Pick an older
+generation in the menu.
+
+### Uninstall
+
+1. Turn Secure Boot off in the firmware: the plain GRUB installed next is not signed.
+2. Set `boot.loader.grub.secureBoot.enable = false` and run `sudo nixos-rebuild boot`.
+   GRUB is reinstalled without signature checks (tested: `uninstall`).
+3. Reboot. Then, if you want, restore the vendor's keys in the firmware and delete
+   `/var/lib/fuerteboote` and `/var/lib/sbctl`. Without these keys you will have to enroll
+   new ones to use Secure Boot again.
 
 ## How it works
 
@@ -199,36 +243,38 @@ Every scenario below is a NixOS VM test (QEMU + OVMF with Secure Boot, KVM) run 
 
 | Test | Scenario |
 |---|---|
-| `auto-enroll` | Keys generated and enrolled during the first install, boot with Secure Boot enforced, graphical theme, initrd secrets, every file on `/boot` signed, idempotent rebuilds (also with `NIXOS_INSTALL_BOOTLOADER=1`), a specialisation booted once through `next_entry` (`grub-reboot`) then back to the default |
+| `auto-enroll` | Keys generated and enrolled during the first install, boot with Secure Boot enforced, graphical theme, initrd secrets, every file on `/boot` signed, idempotent rebuilds (also with `NIXOS_INSTALL_BOOTLOADER=1`), a specialisation booted once through `next_entry` (`grub-reboot`) then back to the default, an older generation booted from its nested submenu |
 | `manual-enroll` | Keys generated, not enrolled; `sbctl enroll-keys --microsoft` by hand; reboot with Secure Boot enforced |
 | `removable` | `efiInstallAsRemovable`, no NVRAM entry, firmware boots `\EFI\BOOT\BOOTX64.EFI` |
 | `os-prober` | os-prober detects a "Windows Boot Manager" (the EDK2 shell signed with db), its GPG signature is invalidated (Windows update) and restored by the boot service, GRUB chainloads it; an EFI binary not signed for the firmware is refused; a fake Linux partition whose `grub.cfg` injects GRUB commands through kernel parameters is dropped; another Linux's shim on the ESP gets an entry and boots, a directory name with a quote is skipped; a binary signed by a CA that is not in the firmware's db is not signed for GRUB; another vendor's `.sig` on the ESP (HP BIOS recovery) is kept, a stale one of ours is removed |
 | `savedefault-rollback` | `default = "saved"`, `savedefault` writes `grubenv`, an entry of "All configurations" (older generation) boots, a bogus `next_entry` falls back to the default |
 | `memtest` | `boot.loader.grub.memtest86` (`extraFiles` PE image) is signed for the firmware and GPG, GRUB starts it and memtest86+ code runs; an EFI shell in `extraFiles` is refused |
+| `uninstall` | Disabling the module reinstalls a GRUB without signature checks and the machine boots; with the module, a modified `grub.cfg` is refused even with Secure Boot off |
 | `self-heal` | Kernel, initrd and a GRUB module modified on `/boot`, rebuild restores them, reboot works; `sign` and `sign-esp` refuse a tree containing a symlink |
 | `grub-replaced` | GRUB image replaced by another binary signed with the db key (stand-in for an older GRUB): the next rebuild reinstalls GRUB instead of keeping it |
 | `key-rotation` | ESP GPG key deleted (as after an upgrade), rebuild regenerates both keys and reinstalls GRUB, reboot works |
 | `db-key-rotation` | A rebuild warns when Secure Boot is on but the db key is not enrolled (the next boot would fail); `sbctl rotate-keys` with Secure Boot on, rebuild re-signs GRUB and kernels, reboot works, a GRUB signed with the old key is refused |
-| `tamper-grub-cfg` | `set check_signatures=no` appended to `grub.cfg`: no userspace starts |
-| `tamper-initrd` | Modified initrd: rejected, no userspace starts |
-| `tamper-module` | Modified `normal.mod`: no userspace starts |
-| `tamper-kernel-unsigned` | Kernel without Authenticode signature but with a valid GPG signature: refused by the firmware |
-| `tamper-grub-unsigned` | GRUB image without Authenticode signature: refused by the firmware |
-| `tamper-esp-oracle` | A file planted on the ESP as an EFI binary gets signed by `sign-esp`, then is copied with its `.sig` over `grub.cfg`: refused (ESP key not trusted) |
-| `tamper-leftover-background` | A `background.pn` (prefix of the configured `background.png`), planted before a rebuild and then copied over `grub.cfg`: not signed, refused |
+| `tamper` | One boot prepares a disk per attack below, then each disk is cold-booted; an untouched one must boot, to prove that the check works |
+| `tamper`: `grub-cfg` | `set check_signatures=no` appended to `grub.cfg`: no userspace starts |
+| `tamper`: `initrd` | Modified initrd: rejected, no userspace starts |
+| `tamper`: `module` | Modified `normal.mod`: no userspace starts |
+| `tamper`: `kernel-unsigned` | Kernel without Authenticode signature but with a valid GPG signature: refused by the firmware |
+| `tamper`: `grub-unsigned` | GRUB image without Authenticode signature: refused by the firmware |
+| `tamper`: `esp-oracle` | A file planted on the ESP as an EFI binary gets signed by `sign-esp`, then is copied with its `.sig` over `grub.cfg`: refused (ESP key not trusted) |
+| `tamper`: `leftover-background` | A `background.pn` (prefix of the configured `background.png`), planted before a rebuild and then copied over `grub.cfg`: not signed, refused |
 | `luks-root` | Root on LUKS, passphrase in the initrd, Secure Boot enforced |
 | `limit-unencrypted-root` | Documents the main limit: with an unencrypted root, a modified Nix store runs at boot |
 | `fwupd` | fwupd's EFI capsule loader is signed with the db key |
-| `eval-*` | Valid configuration evaluates; GRUB 2.12, `boot.loader.grub.users`, `check_signatures` in the GRUB config, BIOS device, `efiSupport = false` and a `splashImage` or `extraFiles` source outside the Nix store are rejected; the "no encrypted root" warning appears without LUKS and not with it |
+| `eval` | Valid configuration evaluates; GRUB 2.12, `boot.loader.grub.users`, `check_signatures` in the GRUB config, BIOS device, `efiSupport = false` and a `splashImage` or `extraFiles` source outside the Nix store are rejected; the "no encrypted root" warning appears without LUKS and not with it |
 
-Continuous integration (`.github/workflows/`): every push runs each check in its own
-job on GitHub's free runners (KVM enabled), on the pinned nixos-unstable and on the
-latest stable NixOS (also weekly). A daily job moves the test pin to the latest
+Continuous integration (`.github/workflows/`): every push that changes more than
+the documentation runs each check in its own job on GitHub's free runners (KVM enabled), on
+the pinned nixos-unstable and on the latest stable NixOS (also weekly). A daily job moves the test pin to the latest
 nixos-unstable, runs everything, commits the update only if all tests pass, and opens an
 issue otherwise. Pushing a `v*` tag runs both suites, then publishes a GitHub release.
 
 ```sh
-nix flake check -L                                   # everything
+nix flake check -L --max-jobs 3                      # everything (each job writes several GB)
 nix build .#checks.x86_64-linux.os-prober -L         # one test
 ```
 
@@ -238,7 +284,7 @@ nix build .#checks.x86_64-linux.os-prober -L         # one test
   `/boot`; the Nix store on disk is not verified, and the kernel command line points
   into it (`init=/nix/store/...`).
 - **No GRUB shell, no entry editor, no GRUB users.** Recovery goes through the firmware
-  boot menu or a USB stick.
+  boot menu or a USB stick (see [Troubleshooting](#troubleshooting)).
 - Rollback: older generations stay signed and bootable (same as lanzaboote).
   Signatures never expire: an attacker who copied `/boot` once can later put back an
   older signed GRUB, `grub.cfg`, kernel and initrd (e.g. a kernel with a known flaw),
