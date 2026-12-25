@@ -6,6 +6,15 @@ and the rest of `boot.loader.grub.*`, with the whole boot chain verified.
 *Fuerte* is Spanish for "strong", a nod to its systemd-boot cousin
 [lanzaboote](https://github.com/nix-community/lanzaboote).
 
+> [!WARNING]
+> This project was built with AI and has **not** had an independent security audit. Please
+> make sure you understand what that implies before using it, and read the
+> [security model](#security) and the [limits](#limits) first.
+
+**Security experts wanted:** if you know Secure Boot, GRUB or boot security, please review
+this module, try to break it, and [report what you find](https://github.com/hugoallaine/fuerteboote/issues).
+Bug reports and feedback from real hardware are welcome too.
+
 ## Supported versions
 
 | Component | Supported | Notes |
