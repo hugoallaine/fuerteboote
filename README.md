@@ -12,8 +12,9 @@ and the rest of `boot.loader.grub.*`, with the whole boot chain verified.
 > [security model](#security) and the [limits](#limits) first.
 
 **Security experts wanted:** if you know Secure Boot, GRUB or boot security, please review
-this module, try to break it, and [report what you find](https://github.com/hugoallaine/fuerteboote/issues).
-Bug reports and feedback from real hardware are welcome too.
+this module and try to break it. Report vulnerabilities privately (see
+[SECURITY.md](SECURITY.md)), and ordinary bugs or feedback from real hardware in the
+[issues](https://github.com/hugoallaine/fuerteboote/issues).
 
 ## Supported versions
 
