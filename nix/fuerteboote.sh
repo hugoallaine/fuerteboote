@@ -18,6 +18,7 @@ ESP_GNUPGHOME=$STATE/gnupg-esp
 ESP_PUBKEY=$STATE/esp-pubkey.gpg
 MANIFEST=$STATE/signed-kernels
 GRUB_MANIFEST=$STATE/signed-grub
+SIG_MANIFEST=$STATE/signed-files
 DB_CERT=/var/lib/sbctl/keys/db/db.pem
 DB_VAR=/sys/firmware/efi/efivars/db-d719b2cb-3d3a-4596-a3bc-dad00e67656f
 
@@ -89,8 +90,59 @@ gen_key() {
 
 # gpg_sign GNUPGHOME FILE
 gpg_sign() {
+  rm -rf -- "$2.sig.tmp"
   GNUPGHOME=$1 gpg --batch --yes --quiet --digest-algo SHA256 --detach-sign -o "$2.sig.tmp" "$2"
   mv "$2.sig.tmp" "$2.sig"
+}
+
+# sign_files BOOT ESP ALWAYS: sign $TO_SIGN with the main key, which takes about 25 ms per file.
+# A signature is kept only if the file and its .sig are, byte for byte, the ones we recorded
+# when we made it with the current key. The record lives next to the keys (root only), so
+# nothing on /boot is trusted, and the caller has already checked that each file may be
+# signed: the result is what signing everything again would give. The file ALWAYS, and
+# every file when NIXOS_INSTALL_BOOTLOADER=1 (the recovery procedure), are signed again.
+# So are kernels, initrds and the theme: install-grub.pl deletes their .sig on every run.
+sign_files() {
+  local boot=$1 esp=$2 always=$3 key line path f count=0
+  local -a lines=() files=() record=()
+  local -A made=() hash=()
+  # Change the version when gpg_sign changes, to replace the signatures made before.
+  key="v1 $(sha "$PUBKEY")"
+  if [[ -e $SIG_MANIFEST ]]; then
+    mapfile -t lines <"$SIG_MANIFEST"
+    [[ ${lines[0]:-} == "$key" ]] || lines=()
+  fi
+  for line in "${lines[@]:1}"; do
+    [[ -n $line ]] || continue
+    made[$line]=1
+    path=${line:130}
+    # Other boot partitions (mirroredBoots) keep their records.
+    [[ $path == "$boot"/* || $path == "$esp"/* ]] || record+=("$line")
+  done
+
+  for f in "${TO_SIGN[@]}"; do
+    files+=("$f")
+    # A directory or a FIFO planted there would make every rebuild fail.
+    if [[ -f $f.sig ]]; then files+=("$f.sig"); else rm -rf -- "$f.sig"; fi
+  done
+  # "HASH  PATH", or "\HASH  PATH" for a name with special characters: never kept.
+  while IFS= read -r line; do hash[${line:66}]=${line:0:64}; done < <(sha256sum -- "${files[@]}")
+
+  for f in "${TO_SIGN[@]}"; do
+    line="${hash[$f]:-} ${hash[$f.sig]:-} $f"
+    if [[ $f == "$always" || ${NIXOS_INSTALL_BOOTLOADER:-} == 1 || -z ${hash[$f]:-} || -z ${made[$line]:-} ]]; then
+      gpg_sign "$GNUPGHOME" "$f"
+      count=$((count + 1))
+      line="${hash[$f]:-} $(sha "$f.sig") $f"
+    fi
+    [[ -z ${hash[$f]:-} ]] || record+=("$line")
+  done
+  # GRUB only knows $PUBKEY: never record signatures made with another key.
+  gpgv --quiet --keyring "$PUBKEY" "$always.sig" "$always" 2>/dev/null ||
+    die "the key in $GNUPGHOME does not match $PUBKEY, GRUB would refuse to boot. Restore both from the same backup, or delete $PUBKEY, then rebuild before rebooting."
+  printf '%s\n' "$key" "${record[@]}" >"$SIG_MANIFEST.new"
+  mv "$SIG_MANIFEST.new" "$SIG_MANIFEST"
+  log "signed $count of ${#TO_SIGN[@]} files in $boot"
 }
 
 # Last 32 bits of the ESP key's fingerprint, the form GRUB's `distrust` takes.
@@ -467,10 +519,8 @@ cmd_sign() {
   done <<<"${GSB_EXTRA_FILES:-}"
 
   declare -A main
-  for f in "${TO_SIGN[@]}"; do
-    main[$f]=1
-    gpg_sign "$GNUPGHOME" "$f"
-  done
+  for f in "${TO_SIGN[@]}"; do main[$f]=1; done
+  sign_files "$boot" "$esp" "$cfg"
   collect_esp "$esp"
   for f in "${ESP_SIGN[@]}"; do
     # Files traced above (extraFiles under EFI/) keep their main-key signature.
@@ -479,7 +529,6 @@ cmd_sign() {
   prune_sigs "$boot" "$esp"
   cp "$PUBKEY" "$boot/grub/secureboot-pubkey.gpg"
   sync
-  log "signed ${#TO_SIGN[@]} files in $boot"
 }
 
 # sign-esp ESP: re-sign ESP EFI binaries (e.g. after a Windows update replaced bootmgfw.efi).

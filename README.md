@@ -142,6 +142,10 @@ Details:
   `/boot` are restored from the store before signing; a GRUB image not signed by
   your key, or not the exact image signed last time (its hash is kept in
   `/var/lib/fuerteboote`), triggers a fresh `grub-install`.
+- A signature is kept from one rebuild to the next only if the file and its `.sig` are
+  exactly the ones recorded in `/var/lib/fuerteboote/signed-files` when it was made with
+  the current key. Anything else is signed again, after the checks above. To sign
+  everything again: `sudo NIXOS_INSTALL_BOOTLOADER=1 /nix/var/nix/profiles/system/bin/switch-to-configuration boot`.
 - `grubenv` changes at runtime and cannot be signed: it is read with
   `load_env --skip-sig saved_entry next_entry`, i.e. only those two variables, which
   can only select an existing (signed) entry.
@@ -167,7 +171,9 @@ GRUB's detached-signature verifier (`grub-core/commands/pgp.c`, GRUB 2.14) only 
 OpenPGP algorithms 1/3 (RSA) and 17 (DSA). There is no ECC support upstream.
 It is not a performance problem: GRUB only verifies the files it reads at boot, and
 RSA verification is as fast as ECDSA (OpenSSL on the test machine: RSA-4096 verify
-42 µs, ECDSA P-256 verify 44 µs). Signing about 400 files takes about 1 s per rebuild.
+42 µs, ECDSA P-256 verify 44 µs). Signing about 400 files takes about 10 s,
+so a rebuild keeps the signatures of unchanged files (see above), except for kernels, initrds
+and the theme, whose signatures the NixOS installer deletes every time.
 The Secure Boot keys (db/KEK/PK) are sbctl's and independent of this choice.
 
 ## Security
@@ -250,7 +256,7 @@ Every scenario below is a NixOS VM test (QEMU + OVMF with Secure Boot, KVM) run 
 | `savedefault-rollback` | `default = "saved"`, `savedefault` writes `grubenv`, an entry of "All configurations" (older generation) boots, a bogus `next_entry` falls back to the default |
 | `memtest` | `boot.loader.grub.memtest86` (`extraFiles` PE image) is signed for the firmware and GPG, GRUB starts it and memtest86+ code runs; an EFI shell in `extraFiles` is refused |
 | `uninstall` | Disabling the module reinstalls a GRUB without signature checks and the machine boots; with the module, a modified `grub.cfg` is refused even with Secure Boot off |
-| `self-heal` | Kernel, initrd and a GRUB module modified on `/boot`, rebuild restores them, reboot works; `sign` and `sign-esp` refuse a tree containing a symlink |
+| `self-heal` | Kernel, initrd and a GRUB module modified on `/boot`, rebuild restores them, reboot works; unchanged files keep their signature, but a `.sig` that is corrupted, missing, copied from another file, made with the ESP key or not made by a rebuild is replaced; a signing key that does not match the one GRUB knows is reported; `sign` and `sign-esp` refuse a tree containing a symlink |
 | `grub-replaced` | GRUB image replaced by another binary signed with the db key (stand-in for an older GRUB): the next rebuild reinstalls GRUB instead of keeping it |
 | `key-rotation` | ESP GPG key deleted (as after an upgrade), rebuild regenerates both keys and reinstalls GRUB, reboot works |
 | `db-key-rotation` | A rebuild warns when Secure Boot is on but the db key is not enrolled (the next boot would fail); `sbctl rotate-keys` with Secure Boot on, rebuild re-signs GRUB and kernels, reboot works, a GRUB signed with the old key is refused |

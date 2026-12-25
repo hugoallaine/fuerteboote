@@ -155,6 +155,7 @@ let
 
   prelude = node: ''
     import os
+    import re
     import shutil
     import subprocess
     import time
@@ -235,6 +236,20 @@ let
 
     def rebuild():
         return machine.succeed("/run/current-system/bin/switch-to-configuration boot 2>&1")
+
+    def signed(output):
+        """How many files a rebuild signed, and out of how many."""
+        m = re.search(r"signed ([0-9]+) of ([0-9]+) files", output)
+        assert m, "no signing report"
+        return int(m.group(1)), int(m.group(2))
+
+    def assert_all_signatures_valid():
+        """gpg accepts every .sig that GRUB may read, with the main key alone."""
+        sigs = "find /boot/grub /boot/kernels -name '*.sig'"
+        good = machine.succeed(
+            f"gpg --homedir ${gpgHome} --no-tty --status-fd 1 --verify-files $({sigs}) </dev/null 2>/dev/null | grep -c VALIDSIG"
+        )
+        t.assertEqual(int(good), int(machine.succeed(f"{sigs} | wc -l")))
 
     def next_entry(title):
         machine.succeed(f"grub-editenv /boot/grub/grubenv set next_entry='{title}'")
@@ -448,8 +463,6 @@ lib.mapAttrs mkTest {
   auto-enroll = {
     config = everything;
     testScript = ''
-      import re
-
       boot()
       assert_secure_boot("1")
 
@@ -465,7 +478,8 @@ lib.mapAttrs mkTest {
           machine.fail("test -e /boot/grub/grubenv.sig")
 
       with subtest("Rebuilding is idempotent"):
-          machine.succeed("NIXOS_INSTALL_BOOTLOADER=1 /run/current-system/bin/switch-to-configuration boot")
+          count, total = signed(machine.succeed("NIXOS_INSTALL_BOOTLOADER=1 /run/current-system/bin/switch-to-configuration boot 2>&1"))
+          t.assertEqual(count, total)
           out = rebuild()
           t.assertNotIn("forcing grub-install", out)
 
@@ -527,8 +541,6 @@ lib.mapAttrs mkTest {
   os-prober = {
     config = everything;
     testScript = ''
-      import re
-
       bootmgfw = "/boot/EFI/Microsoft/Boot/bootmgfw.efi"
       boot()
       machine.succeed("mkdir -p /boot/EFI/Microsoft/Boot && touch /boot/EFI/Microsoft/Boot/BCD")
@@ -619,8 +631,6 @@ lib.mapAttrs mkTest {
   savedefault-rollback = {
     config = removableSaved;
     testScript = ''
-      import re
-
       boot()
       assert_secure_boot("1")
       machine.succeed("grep -q -- --disable-cli /boot/grub/state")
@@ -705,8 +715,44 @@ lib.mapAttrs mkTest {
       )
       out = rebuild()
       t.assertIn("restoring", out)
+
+      with subtest("A signature that is not exactly ours is replaced, the others are kept"):
+          count, total = signed(rebuild())
+          # install-grub.pl deletes the .sig of kernels and initrds; grub.cfg is always signed.
+          kernels = int(machine.succeed("ls /boot/kernels | grep -vc '[.]sig$'"))
+          t.assertEqual(count, kernels + 1)
+          t.assertGreater(total, 300)
+          mods = "/boot/grub/x86_64-efi"
+          record = "/var/lib/fuerteboote/signed-files"
+          machine.succeed(
+              f"echo garbage >> {mods}/ext2.mod.sig",
+              f"rm {mods}/ntfs.mod.sig && mkdir -p {mods}/ntfs.mod.sig/x {mods}/ntfs.mod.sig.tmp",
+              # As if the file had changed since it was signed (a GRUB update).
+              f"grep -q '/gzio.mod$' {record} && sed -i -E '/[/]gzio.mod$/ s/^.{{64}}/{'0' * 64}/' {record}",
+              f"echo >> {record}",
+              f"cp {mods}/fat.mod.sig {mods}/btrfs.mod.sig",
+              f"GNUPGHOME=${gpgEspHome} gpg --batch --yes --detach-sign -o {mods}/xfs.mod.sig {mods}/xfs.mod",
+              f"rm {mods}/lvm.mod.sig",
+              # Valid, but not the one that we made.
+              f"GNUPGHOME=${gpgHome} gpg --batch --yes --detach-sign -o {mods}/luks.mod.sig {mods}/luks.mod",
+              # A modified file with a valid signature of its new content.
+              f"echo garbage >> {mods}/zfs.mod && GNUPGHOME=${gpgHome} gpg --batch --yes --detach-sign -o {mods}/zfs.mod.sig {mods}/zfs.mod",
+          )
+          out = rebuild()
+          t.assertIn("zfs.mod, restoring it", out)
+          t.assertEqual(signed(out), (count + 8, total))
+          assert_all_signatures_valid()
+
+      # GRUB accepts the signatures that were kept.
       reboot()
       assert_secure_boot("1")
+
+      with subtest("Signatures made with a key that GRUB does not know are reported"):
+          machine.succeed("cd /var/lib/fuerteboote && mv gnupg right && cp -a gnupg-esp gnupg")
+          t.assertIn("does not match", machine.fail("/run/current-system/bin/switch-to-configuration boot 2>&1"))
+          machine.succeed("cd /var/lib/fuerteboote && rm -r gnupg && mv right gnupg")
+          rebuild()
+          assert_all_signatures_valid()
 
       with subtest("symlinks are refused (a non-FAT /boot could redirect writes to the keys)"):
           machine.succeed("mkdir -p /root/fake/grub && ln -s /var/lib/fuerteboote/pubkey.gpg /root/fake/grub/esp-pubkey.gpg")
@@ -746,6 +792,10 @@ lib.mapAttrs mkTest {
       out = rebuild()
       t.assertIn("forcing grub-install", out)
       t.assertNotEqual(old, machine.succeed("sha256sum /boot/grub/secureboot-pubkey.gpg"))
+      # No signature of the old key is kept.
+      count, total = signed(out)
+      t.assertEqual(count, total)
+      assert_all_signatures_valid()
       reboot()
       assert_secure_boot("1")
     '';
