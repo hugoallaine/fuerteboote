@@ -3,6 +3,23 @@
 let
   inherit (pkgs) lib;
 
+  # kmod >= 34 links zlib, which the initrd of nixpkgs' vmTools does not copy: no disk image
+  # can be built. Only the image builder gets this kmod, not the tested system.
+  # Drop this once vmTools copies libz.
+  testPkgs = pkgs.extend (
+    _: prev: {
+      vmTools =
+        if lib.versionAtLeast prev.kmod.version "34" then
+          prev.vmTools.override {
+            kmod = prev.kmod.overrideAttrs (old: {
+              mesonFlags = old.mesonFlags ++ [ "-Dzlib=disabled" ];
+            });
+          }
+        else
+          prev.vmTools;
+    }
+  );
+
   efivar = name: "/sys/firmware/efi/efivars/${name}-8be4df61-93ca-11d2-aa0d-00e098032b8c";
   dbCert = "/var/lib/sbctl/keys/db/db.pem";
   gpgHome = "/var/lib/fuerteboote/gnupg";
@@ -13,33 +30,46 @@ let
     { pkgs, ... }:
     {
       imports = [ module ];
-      virtualisation = {
-        useBootLoader = true;
-        useEFIBoot = true;
+      # The disks are thrown away: do not wait for the host to write them out. A guest crash
+      # still loses exactly what the guest had not written.
+      options.virtualisation.qemu.drives = lib.mkOption {
+        type = lib.types.listOf (lib.types.submodule { driveExtraOpts.cache = lib.mkForce "unsafe"; });
       };
-      boot.loader = {
-        timeout = 1;
-        efi.canTouchEfiVariables = lib.mkDefault true;
-        grub = {
-          enable = true;
-          efiSupport = true;
-          device = "nodev";
-          secureBoot = {
-            enable = true;
-            autoEnrollKeys.enable = lib.mkDefault true;
-          };
-          # Mirror GRUB's output (and errors) on the serial console, keeping gfxterm/themes.
-          extraConfig = ''
-            serial --unit=0 --speed=115200
-            terminal_output --append serial
-          '';
+      config = {
+        virtualisation = {
+          useBootLoader = true;
+          useEFIBoot = true;
+          cores = 2;
         };
+        # Not needed here, and waiting for a lease doubles the boot time.
+        networking.useDHCP = false;
+        documentation.enable = false;
+        # In every image, so that more tests share the same one.
+        system.extraDependencies = [ pkgs.edk2-uefi-shell ];
+        boot.loader = {
+          timeout = 1;
+          efi.canTouchEfiVariables = lib.mkDefault true;
+          grub = {
+            enable = true;
+            efiSupport = true;
+            device = "nodev";
+            secureBoot = {
+              enable = true;
+              autoEnrollKeys.enable = lib.mkDefault true;
+            };
+            # Mirror GRUB's output (and errors) on the serial console, keeping gfxterm/themes.
+            extraConfig = ''
+              serial --unit=0 --speed=115200
+              terminal_output --append serial
+            '';
+          };
+        };
+        environment.systemPackages = with pkgs; [
+          sbsigntool
+          gnupg
+          grub2
+        ];
       };
-      environment.systemPackages = with pkgs; [
-        sbsigntool
-        gnupg
-        grub2
-      ];
     };
 
   prelude = ''
@@ -52,8 +82,14 @@ let
     def assert_secure_boot(expected):
         t.assertEqual(efi_byte("${efivar "SecureBoot"}"), expected)
 
+    boot_time = 0.0  # slowest complete boot
+    init_time = 0.0  # from the firmware starting GRUB to init, when seen
+
     def boot():
+        global boot_time
+        start = time.monotonic()
         machine.wait_for_unit("multi-user.target")
+        boot_time = max(boot_time, time.monotonic() - start)
 
     def reboot():
         machine.shutdown()
@@ -69,18 +105,42 @@ let
     def wait_console(regex, minutes=5):
         machine.wait_for_console_text(regex, timeout=timedelta(minutes=minutes))
 
-    def assert_no_userspace():
-        """Cold boot and check that the firmware starts GRUB but nothing reaches userspace.
-
-        GRUB's errors are not on the serial console, so we assert the outcome. A rejected
-        initrd still lets the signed kernel start (and panic without a root fs); what must
-        never happen is running an init. The console log restarts empty with each start.
-        """
+    def crash():
+        # A kernel panic makes QEMU exit by itself.
+        if machine.process and machine.process.poll() is not None:
+            machine.wait_for_shutdown()
         machine.crash()
+
+    def reaches_userspace():
+        """Cold boot; tell whether an init runs once the firmware has started a boot image.
+
+        GRUB's errors are not on the serial console, so we look at the outcome. A rejected
+        initrd still lets the signed kernel start (and panic without a root fs); what must
+        never happen is running an init. A normal boot does it about a third of the way to
+        multi-user.target. We wait twice the slowest complete boot of this very VM, or five
+        times a normal start of init when a control measured it: slow machines wait longer.
+        The console log restarts empty with each start.
+        """
+        global init_time
+        assert boot_time > 0, "boot() must run first, to know how long a boot takes"
+        crash()
         machine.start()
         wait_console("grubx64.efi|BOOTX64.EFI")
-        time.sleep(90)
-        t.assertNotIn("as init process", machine.get_console_log(), "tampered system ran userspace")
+        start = time.monotonic()
+        limit = max(10, 5 * init_time if init_time else 2 * boot_time)
+        while time.monotonic() - start < limit:
+            # Look at the process first: what it printed before exiting must be seen.
+            stopped = machine.process is None or machine.process.poll() is not None
+            time.sleep(0.5)
+            if "as init process" in machine.get_console_log():
+                init_time = time.monotonic() - start
+                return True
+            if stopped:
+                break
+        return False
+
+    def assert_no_userspace():
+        t.assertFalse(reaches_userspace(), "tampered system ran userspace")
   '';
 
   mkTest =
@@ -89,7 +149,7 @@ let
       config ? { },
       testScript,
     }:
-    pkgs.testers.runNixOSTest {
+    testPkgs.testers.runNixOSTest {
       name = "fuerteboote-${name}";
       nodes.machine = {
         imports = [
@@ -98,7 +158,10 @@ let
         ];
       };
       testScript =
-        if builtins.isFunction testScript then { nodes, ... }@args: prelude + testScript args else prelude + testScript;
+        if builtins.isFunction testScript then
+          { nodes, ... }@args: prelude + testScript args
+        else
+          prelude + testScript;
     };
 
   evalSystem =
@@ -120,15 +183,16 @@ let
       };
     };
 
-  # Evaluation-only checks: the module must reject unsupported setups, and accept a valid one
-  # (so that a rejection is not caused by an unrelated evaluation error).
-  evalCheck =
-    name: shouldSucceed: config:
+  # Evaluation-only checks. A bad setup must be rejected by our own assertion (not by an
+  # unrelated error), and a valid one must evaluate completely.
+  evalRejects =
+    name: message: config:
     let
-      result = builtins.tryEval (evalSystem config).config.system.build.toplevel.drvPath;
+      failed = lib.filter (a: !a.assertion) (evalSystem config).config.assertions;
     in
-    assert lib.assertMsg (result.success == shouldSucceed) "eval-${name}: expected success = ${lib.boolToString shouldSucceed}";
-    pkgs.runCommand "fuerteboote-eval-${name}" { } "touch $out";
+    lib.assertMsg (lib.any (
+      a: lib.hasInfix message a.message
+    ) failed) "eval-${name}: not rejected with \"${message}\"";
 
   # The "no encrypted root" warning must appear exactly when there is no encrypted root.
   evalWarns =
@@ -136,8 +200,50 @@ let
     let
       warns = lib.any (lib.hasInfix "no encrypted root filesystem") (evalSystem config).config.warnings;
     in
-    assert lib.assertMsg (warns == shouldWarn) "eval-${name}: expected warning = ${lib.boolToString shouldWarn}";
-    pkgs.runCommand "fuerteboote-eval-${name}" { } "touch $out";
+    lib.assertMsg (
+      warns == shouldWarn
+    ) "eval-${name}: expected warning = ${lib.boolToString shouldWarn}";
+
+  # Building a disk image writes several GB, more than running a test costs. Tests with the
+  # same configuration share one, so options that do not interact are enabled together.
+  everything =
+    { pkgs, ... }:
+    {
+      # For os-prober: an unencrypted partition holding a fake Linux.
+      virtualisation.emptyDiskImages = [ 64 ];
+      boot.loader.grub = {
+        theme = "${pkgs.nixos-grub2-theme}";
+        useOSProber = true;
+        memtest86.enable = true;
+      };
+      boot.initrd.secrets."/etc/initrd-secret" = pkgs.writeText "initrd-secret" "s3cret";
+      services.fwupd.enable = true;
+      environment.systemPackages = [ pkgs.openssl ];
+      specialisation = {
+        alt.configuration = {
+          boot.initrd.kernelModules = [ "loop" ];
+          environment.etc."specialisation-name".text = "alt";
+        };
+        # An EFI shell signed with db could start our kernel with any initrd.
+        shell.configuration.boot.loader.grub.extraFiles."shell.efi" = shell;
+      };
+    };
+
+  # No NVRAM boot entry: the firmware falls back to \EFI\BOOT\BOOTX64.EFI.
+  removableSaved = {
+    boot.loader = {
+      efi.canTouchEfiVariables = false;
+      grub = {
+        efiInstallAsRemovable = true;
+        default = "saved";
+      };
+    };
+  };
+
+  notEnrolled = {
+    boot.loader.grub.secureBoot.autoEnrollKeys.enable = false;
+    specialisation.off.configuration.boot.loader.grub.secureBoot.enable = lib.mkForce false;
+  };
 
   attacks = {
     grub-cfg = "echo 'set check_signatures=no' >> /boot/grub/grub.cfg";
@@ -160,16 +266,7 @@ lib.mapAttrs mkTest {
   # machine boots with Secure Boot enforced, a graphical theme, initrd secrets and a
   # specialisation booted once through grubenv (grub-reboot).
   auto-enroll = {
-    config =
-      { pkgs, ... }:
-      {
-        boot.loader.grub.theme = "${pkgs.nixos-grub2-theme}";
-        boot.initrd.secrets."/etc/initrd-secret" = pkgs.writeText "initrd-secret" "s3cret";
-        specialisation.alt.configuration = {
-          boot.initrd.kernelModules = [ "loop" ];
-          environment.etc."specialisation-name".text = "alt";
-        };
-      };
+    config = everything;
     testScript = ''
       import re
 
@@ -203,12 +300,21 @@ lib.mapAttrs mkTest {
           t.assertEqual(machine.succeed("cat /etc/specialisation-name").strip(), "alt")
           reboot()
           machine.fail("test -e /etc/specialisation-name")
+
+      with subtest("Older generations stay in the menu when they have specialisations"):
+          machine.succeed("grub-script-check /boot/grub/grub.cfg")
+          sub = re.search(r'submenu --unrestricted "(NixOS - Configuration 1 [^"]*)"', cfg)
+          entry = re.search(r'menuentry --unrestricted "(NixOS - Configuration 1 - \(alt[^"]*)"', cfg)
+          assert sub and entry, "no nested entry for configuration 1"
+          next_entry("NixOS - All configurations>" + sub.group(1) + ">" + entry.group(1))
+          reboot()
+          t.assertEqual(machine.succeed("cat /etc/specialisation-name").strip(), "alt")
     '';
   };
 
   # Keys are generated but not enrolled; the user enrolls them by hand.
   manual-enroll = {
-    config.boot.loader.grub.secureBoot.autoEnrollKeys.enable = false;
+    config = notEnrolled;
     testScript = ''
       boot()
       assert_secure_boot("0")
@@ -226,10 +332,7 @@ lib.mapAttrs mkTest {
 
   # No NVRAM boot entry: the firmware falls back to \EFI\BOOT\BOOTX64.EFI.
   removable = {
-    config.boot.loader = {
-      efi.canTouchEfiVariables = false;
-      grub.efiInstallAsRemovable = true;
-    };
+    config = removableSaved;
     testScript = ''
       boot()
       assert_secure_boot("1")
@@ -242,13 +345,7 @@ lib.mapAttrs mkTest {
   # os-prober finds a "Windows Boot Manager" (the EDK2 UEFI shell in disguise); another
   # Linux's shim on the ESP (the shell again) gets its own entry.
   os-prober = {
-    config = {
-      boot.loader.grub.useOSProber = true;
-      system.extraDependencies = [ pkgs.edk2-uefi-shell ];
-      # An unencrypted partition holding a fake Linux for os-prober to find.
-      virtualisation.emptyDiskImages = [ 64 ];
-      environment.systemPackages = [ pkgs.openssl ];
-    };
+    config = everything;
     testScript = ''
       import re
 
@@ -315,7 +412,10 @@ lib.mapAttrs mkTest {
           next_entry("otherlinux")
           machine.shutdown()
           machine.start()
+          wait_console("grubx64.efi")
+          start = time.monotonic()
           wait_console("UEFI Interactive Shell")
+          chainload_time = time.monotonic() - start
           machine.crash()
           machine.start()
           boot()
@@ -326,7 +426,7 @@ lib.mapAttrs mkTest {
           machine.shutdown()
           machine.start()
           wait_console("grubx64.efi")
-          time.sleep(60)
+          time.sleep(max(15, 5 * chainload_time))
           t.assertNotIn("UEFI Interactive Shell", machine.get_console_log())
           machine.crash()
           machine.start()
@@ -345,7 +445,7 @@ lib.mapAttrs mkTest {
   # savedefault + rollback: every entry must be bootable (GRUB 2.14 denies entries that are
   # not --unrestricted when the CLI is disabled), including "All configurations".
   savedefault-rollback = {
-    config.boot.loader.grub.default = "saved";
+    config = removableSaved;
     testScript = ''
       import re
 
@@ -375,28 +475,53 @@ lib.mapAttrs mkTest {
 
   # extraFiles holding an unsigned PE image (memtest86+) gets signed for the firmware.
   memtest = {
-    config = {
-      boot.loader.grub.memtest86.enable = true;
-      # An EFI shell signed with db could start our kernel with any initrd.
-      specialisation.shell.configuration.boot.loader.grub.extraFiles."shell.efi" = shell;
-    };
+    config = everything;
     testScript =
       { nodes, ... }:
       ''
-      boot()
-      out = machine.fail("${nodes.machine.specialisation.shell.configuration.system.build.toplevel}/bin/switch-to-configuration boot 2>&1")
-      t.assertIn("unsigned EFI image", out)
-      machine.fail("sbverify --cert ${dbCert} /boot/shell.efi")
-      rebuild()
-      machine.succeed("sbverify --cert ${dbCert} /boot/memtest.bin")
-      machine.succeed("gpg --homedir ${gpgHome} --verify /boot/memtest.bin.sig /boot/memtest.bin")
-      next_entry("Memtest86+")
-      machine.shutdown()
-      machine.start()
-      # memtest86+ prints this from its own code, so the firmware accepted and ran it.
-      # (memtest86+ 8.10 then page-faults on OVMF, with or without Secure Boot.)
-      wait_console("Trying to terminate EFI services")
-    '';
+        boot()
+        out = machine.fail("${nodes.machine.specialisation.shell.configuration.system.build.toplevel}/bin/switch-to-configuration boot 2>&1")
+        t.assertIn("unsigned EFI image", out)
+        machine.fail("sbverify --cert ${dbCert} /boot/shell.efi")
+        rebuild()
+        machine.succeed("sbverify --cert ${dbCert} /boot/memtest.bin")
+        machine.succeed("gpg --homedir ${gpgHome} --verify /boot/memtest.bin.sig /boot/memtest.bin")
+        next_entry("Memtest86+")
+        machine.shutdown()
+        machine.start()
+        # memtest86+ prints this from its own code, so the firmware accepted and ran it.
+        # (memtest86+ 8.10 then page-faults on OVMF, with or without Secure Boot.)
+        wait_console("Trying to terminate EFI services")
+      '';
+  };
+
+  # README "Troubleshooting": disabling the module gives back a plain GRUB, and with the
+  # module GRUB checks signatures even when Secure Boot is off.
+  uninstall = {
+    config = notEnrolled;
+    testScript =
+      { nodes, ... }:
+      ''
+        boot()
+        assert_secure_boot("0")
+        machine.succeed("fuerteboote check-enrolled")
+
+        with subtest("Disabling the module reinstalls a GRUB that checks nothing"):
+            machine.succeed("${nodes.machine.specialisation.off.configuration.system.build.toplevel}/bin/switch-to-configuration boot 2>&1")
+            machine.fail("grep -q -- --pubkey /boot/grub/state")
+            # Would be refused if signatures were still checked.
+            machine.succeed("echo '# modified' >> /boot/grub/grub.cfg")
+            reboot()
+            machine.fail("command -v fuerteboote")
+
+        with subtest("With the module, a modified file is refused even with Secure Boot off"):
+            machine.succeed("${nodes.machine.system.build.toplevel}/bin/switch-to-configuration boot 2>&1")
+            reboot()
+            assert_secure_boot("0")
+            machine.succeed("fuerteboote check-enrolled")
+            machine.succeed("echo '# modified' >> /boot/grub/grub.cfg && sync")
+            assert_no_userspace()
+      '';
   };
 
   # Files modified on /boot behind NixOS' back are restored from the store.
@@ -425,7 +550,6 @@ lib.mapAttrs mkTest {
   # Another binary signed with our db key put in place of GRUB (e.g. an older, vulnerable
   # GRUB): the firmware accepts it, but the next rebuild must replace it, not keep it.
   grub-replaced = {
-    config.system.extraDependencies = [ pkgs.edk2-uefi-shell ];
     testScript = ''
       grub = "/boot/EFI/NixOS-boot/grubx64.efi"
       boot()
@@ -545,7 +669,7 @@ lib.mapAttrs mkTest {
 
   # fwupd's EFI capsule loader is signed so firmware updates keep working.
   fwupd = {
-    config.services.fwupd.enable = true;
+    config = everything;
     testScript = ''
       boot()
       # fwupd is D-Bus activated; starting it pulls in the signing service.
@@ -555,38 +679,82 @@ lib.mapAttrs mkTest {
       machine.succeed("ls /run/fwupd-efi/*.signed")
     '';
   };
-}
-// {
-  eval-ok = evalCheck "ok" true { };
-  eval-grub-2_12 = evalCheck "grub-2_12" false {
-    nixpkgs.overlays = [ (_: prev: { grub2 = prev.grub2.overrideAttrs { version = "2.12"; }; }) ];
-  };
-  eval-users = evalCheck "users" false { boot.loader.grub.users.root.password = "x"; };
-  eval-check-signatures = evalCheck "check-signatures" false {
-    boot.loader.grub.extraConfig = "set check_signatures=no";
-  };
-  eval-warn-unencrypted = evalWarns "warn-unencrypted" true { };
-  eval-no-warn-luks = evalWarns "no-warn-luks" false {
-    boot.initrd.luks.devices.cryptroot.device = "/dev/vda2";
-  };
-  eval-splash-outside-store = evalCheck "splash-outside-store" false {
-    boot.loader.grub.splashImage = "/boot/evil.png";
-  };
-  eval-extra-file-outside-store = evalCheck "extra-file-outside-store" false {
-    boot.loader.grub.extraFiles."evil.cfg" = "/boot/evil.cfg";
-  };
-  eval-bios = evalCheck "bios" false { boot.loader.grub.device = "/dev/vda"; };
-  eval-no-efi = evalCheck "no-efi" false { boot.loader.grub.efiSupport = false; };
-}
-# Modifying anything GRUB or the firmware loads must keep the system from reaching userspace.
-// lib.mapAttrs' (
-  name: cmd:
-  lib.nameValuePair "tamper-${name}" (mkTest "tamper-${name}" {
+  # Modifying anything GRUB or the firmware loads must keep the system from reaching
+  # userspace. One boot prepares a disk per attack, then each disk is cold-booted.
+  tamper = {
     testScript = ''
+      import json
+      import subprocess
+
+      attacks = json.loads(${builtins.toJSON (builtins.toJSON attacks)})
+
+      def copy(src, dst):
+          subprocess.run(["cp", "--sparse=always", src, dst], check=True)
+
+      def snapshot(name):
+          machine.succeed("sync")
+          machine.send_monitor_command("stop")
+          copy(disk, disk.with_suffix("." + name))
+          machine.send_monitor_command("cont")
+
       boot()
       assert_secure_boot("1")
-      machine.succeed("${cmd}", "sync")
-      assert_no_userspace()
+      # Created by the first start.
+      disk = next(machine.state_dir.glob("*.qcow2"))
+      esp = machine.succeed("findmnt -no SOURCE /boot").strip()
+      machine.succeed(f"umount /boot && cat {esp} > /root/esp.img && mount {esp} /boot")
+      snapshot("control")
+      for name, attack in attacks.items():
+          machine.succeed(attack)
+          machine.succeed("umount /boot")
+          machine.fail(f"cmp -s {esp} /root/esp.img")
+          machine.succeed(f"mount {esp} /boot")
+          snapshot(name)
+          machine.succeed(f"umount /boot && cat /root/esp.img > {esp} && mount {esp} /boot")
+
+      # The same check must see an untouched system start, or it proves nothing.
+      with subtest("control: the untouched disk boots"):
+          crash()
+          copy(disk.with_suffix(".control"), disk)
+          assert reaches_userspace(), "the untouched system did not boot"
+
+      for name in attacks:
+          with subtest(f"{name} is refused"):
+              crash()
+              copy(disk.with_suffix("." + name), disk)
+              assert_no_userspace()
     '';
-  })
-) attacks
+  };
+}
+// {
+  # All evaluation-only checks in one: each only takes a moment.
+  eval =
+    let
+      loader = "boot.loader.grub";
+    in
+    assert (evalSystem { }).config.system.build.toplevel.drvPath != "";
+    assert evalRejects "grub-2_12" "requires GRUB >= 2.14" {
+      nixpkgs.overlays = [ (_: prev: { grub2 = prev.grub2.overrideAttrs { version = "2.12"; }; }) ];
+    };
+    assert evalRejects "users" "incompatible with ${loader}.users" {
+      boot.loader.grub.users.root.password = "x";
+    };
+    assert evalRejects "check-signatures" "do not set check_signatures" {
+      boot.loader.grub.extraConfig = "set check_signatures=no";
+    };
+    assert evalRejects "splash-outside-store" "must be Nix paths or store paths" {
+      boot.loader.grub.splashImage = "/boot/evil.png";
+    };
+    assert evalRejects "extra-file-outside-store" "must be Nix paths or store paths" {
+      boot.loader.grub.extraFiles."evil.cfg" = "/boot/evil.cfg";
+    };
+    assert evalRejects "bios" "is UEFI only" { boot.loader.grub.device = "/dev/vda"; };
+    assert evalRejects "no-efi" "requires ${loader}.efiSupport" {
+      boot.loader.grub.efiSupport = false;
+    };
+    assert evalWarns "warn-unencrypted" true { };
+    assert evalWarns "no-warn-luks" false {
+      boot.initrd.luks.devices.cryptroot.device = "/dev/vda2";
+    };
+    pkgs.runCommand "fuerteboote-eval" { } "touch $out";
+}

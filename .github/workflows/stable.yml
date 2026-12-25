@@ -1,11 +1,20 @@
 # Run every test on the latest stable NixOS (the newest nixos-YY.MM channel, found
 # automatically). Weekly too, since stable moves without any change here.
+# Skipped when only the documentation changes.
 name: Stable NixOS
 
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - ".github/ISSUE_TEMPLATE/**"
+      - LICENSE
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - ".github/ISSUE_TEMPLATE/**"
+      - LICENSE
   schedule:
     - cron: "43 5 * * 1"
   workflow_dispatch:
