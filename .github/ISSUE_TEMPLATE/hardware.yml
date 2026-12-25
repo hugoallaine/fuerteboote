@@ -1,0 +1,47 @@
+name: Hardware report
+description: It works (or partly works) on your machine
+title: "Hardware: "
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for testing! Success reports help as much as bugs. If something is broken, please use the bug report instead.
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware
+      description: Machine or motherboard model, GPU, and firmware version if you know it
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: fuerteboote tag or commit, and output of `nixos-version`
+    validations:
+      required: true
+  - type: dropdown
+    id: enrollment
+    attributes:
+      label: How did you enroll the keys?
+      options:
+        - Automatically (autoEnrollKeys), with --microsoft
+        - Manually, with --microsoft
+        - Without --microsoft
+    validations:
+      required: true
+  - type: checkboxes
+    id: tested
+    attributes:
+      label: What did you check?
+      options:
+        - label: "`sbctl status` shows Secure Boot enabled after a reboot"
+        - label: An older generation boots
+        - label: Windows boots from GRUB
+        - label: Another Linux distribution boots from GRUB
+        - label: Encrypted root (LUKS)
+        - label: A custom GRUB theme
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Anything surprising, or firmware settings that were needed

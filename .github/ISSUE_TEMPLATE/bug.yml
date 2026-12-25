@@ -1,0 +1,64 @@
+name: Bug report
+description: The rebuild fails, the machine does not boot, or something is refused
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security vulnerability?** Do not report it here, use the [private form](https://github.com/hugoallaine/fuerteboote/security/advisories/new).
+        Never paste anything from `/var/lib/sbctl/keys` or `/var/lib/fuerteboote`: they hold your private keys.
+  - type: dropdown
+    id: stage
+    attributes:
+      label: Where does it fail?
+      options:
+        - Evaluation or nixos-rebuild
+        - Key enrollment
+        - The firmware refuses GRUB
+        - GRUB starts but refuses a file or an entry
+        - The kernel or initrd starts but the system does not
+        - Booting another OS (Windows, other Linux)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened, and what did you expect?
+      description: Include the exact error message. A photo of the screen is fine.
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Your boot.loader configuration
+      render: nix
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: fuerteboote version
+      placeholder: tag or commit from your flake.lock
+    validations:
+      required: true
+  - type: input
+    id: nixos
+    attributes:
+      label: NixOS version
+      description: Output of `nixos-version`
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware
+      description: Machine or motherboard model, and firmware version if you know it
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Output of `sudo sbctl status`, `sudo fuerteboote check-enrolled`, and the `fuerteboote:` lines of the last rebuild
+      render: text
