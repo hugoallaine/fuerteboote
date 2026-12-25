@@ -9,12 +9,17 @@ on:
         description: Artifact holding a flake.lock to test instead of the committed one
         type: string
         default: ""
+      stable:
+        description: Test on the latest stable NixOS instead of the pinned nixpkgs
+        type: boolean
+        default: false
 
 jobs:
   list:
     runs-on: ubuntu-latest
     outputs:
       checks: ${{ steps.list.outputs.checks }}
+      override: ${{ steps.nixpkgs.outputs.override }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -22,8 +27,16 @@ jobs:
         with:
           name: ${{ inputs.lock-artifact }}
       - uses: cachix/install-nix-action@v31
+      # Resolved once, so that every job tests the same revision.
+      - id: nixpkgs
+        if: inputs.stable
+        run: |
+          read -r rev ref < <(git ls-remote --heads https://github.com/NixOS/nixpkgs 'nixos-[0-9][0-9].[0-9][0-9]' | sort -k2 -V | tail -1)
+          [ -n "$rev" ]
+          echo "Testing ${ref#refs/heads/} at $rev" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "override=--override-input nixpkgs github:NixOS/nixpkgs/$rev" >> "$GITHUB_OUTPUT"
       - id: list
-        run: echo "checks=$(nix eval --json .#checks.x86_64-linux --apply builtins.attrNames)" >> "$GITHUB_OUTPUT"
+        run: echo "checks=$(nix eval --json .#checks.x86_64-linux ${{ steps.nixpkgs.outputs.override }} --apply builtins.attrNames)" >> "$GITHUB_OUTPUT"
 
   check:
     needs: list
@@ -56,4 +69,4 @@ jobs:
             system-features = nixos-test benchmark big-parallel kvm
 
       - name: ${{ matrix.check }}
-        run: nix build -L ".#checks.x86_64-linux.${{ matrix.check }}"
+        run: nix build -L ".#checks.x86_64-linux.${{ matrix.check }}" ${{ needs.list.outputs.override }}

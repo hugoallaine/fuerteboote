@@ -1,0 +1,63 @@
+# Publish a GitHub release for every v* tag, once all tests pass on that tag.
+# Notes: the annotated tag's message, then the commits since the previous tag.
+# Run it by hand (with a tag name) to publish an existing tag; tests are skipped then.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to publish
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/tests.yml
+
+  tests-stable:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/tests.yml
+    with:
+      stable: true
+
+  release:
+    needs: [tests, tests-stable]
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # checkout can replace an annotated tag with a plain one: fetch the real one.
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          {
+            if [ "$(git cat-file -t "refs/tags/$TAG")" = tag ]; then
+              git tag -l --format='%(contents:subject)%0a%0a%(contents:body)' "$TAG"
+            fi
+            echo "## Changes"
+            echo
+            previous=$(git describe --tags --abbrev=0 --match 'v*' "$TAG^" 2>/dev/null || true)
+            # The daily flake.lock updates are noise.
+            git log --no-merges --invert-grep --grep='^flake.lock: update' \
+              --format='- %s (%h)' "${previous:+$previous..}$TAG"
+            if [ -n "$previous" ]; then
+              printf '\n**Full diff:** %s/%s/compare/%s...%s\n' \
+                "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$previous" "$TAG"
+            fi
+          } > notes.md
+          cat notes.md
+          gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md

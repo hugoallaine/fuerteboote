@@ -21,7 +21,7 @@ this module and try to break it. Report vulnerabilities privately (see
 | Component | Supported | Notes |
 |---|---|---|
 | GRUB | **≥ 2.14** | `--disable-cli` is required for security and only exists since 2.14; older versions are rejected at evaluation time. |
-| NixOS / nixpkgs | Any release shipping GRUB ≥ 2.14 (**NixOS ≥ 26.11**, **nixos-unstable**) | Tests run against the nixos-unstable revision pinned in [`flake.lock`](flake.lock), updated by CI when all tests pass. Older releases need GRUB from unstable (tested on 26.05, same `install-grub.pl`): `nixpkgs.overlays = [ (_: _: { grub2 = pkgs-unstable.grub2; }) ];` |
+| NixOS / nixpkgs | Any release shipping GRUB ≥ 2.14 (**NixOS ≥ 26.11**, **nixos-unstable**) | CI tests the latest stable NixOS and the nixos-unstable revision pinned in [`flake.lock`](flake.lock), updated when all tests pass. Older releases need GRUB from unstable (tested on 26.05, same `install-grub.pl`): `nixpkgs.overlays = [ (_: _: { grub2 = pkgs-unstable.grub2; }) ];` |
 | sbctl | 0.18 (tested) | Keys in `/var/lib/sbctl`. |
 | Platform | x86_64 UEFI (tested) | i386-efi and arm64-efi are wired but untested. BIOS boot is not supported. |
 | Real hardware | 1 x86_64 UEFI laptop (2026-11-09) | NixOS 26.05 + GRUB 2.14 from unstable, automatic enrollment with `--microsoft`, os-prober dual boot with Windows, minegrub-world-sel theme, older generations, `fwsetup` entry. |
@@ -222,9 +222,10 @@ Every scenario below is a NixOS VM test (QEMU + OVMF with Secure Boot, KVM) run 
 | `eval-*` | Valid configuration evaluates; GRUB 2.12, `boot.loader.grub.users`, `check_signatures` in the GRUB config, BIOS device, `efiSupport = false` and a `splashImage` or `extraFiles` source outside the Nix store are rejected; the "no encrypted root" warning appears without LUKS and not with it |
 
 Continuous integration (`.github/workflows/`): every push runs each check in its own
-job on GitHub's free runners (KVM enabled), and a daily job moves the test pin to the
-latest nixos-unstable, runs everything, commits the update only if all tests pass, and
-opens an issue otherwise.
+job on GitHub's free runners (KVM enabled), on the pinned nixos-unstable and on the
+latest stable NixOS (also weekly). A daily job moves the test pin to the latest
+nixos-unstable, runs everything, commits the update only if all tests pass, and opens an
+issue otherwise. Pushing a `v*` tag runs both suites, then publishes a GitHub release.
 
 ```sh
 nix flake check -L                                   # everything
