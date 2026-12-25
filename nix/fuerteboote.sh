@@ -18,7 +18,7 @@ ESP_GNUPGHOME=$STATE/gnupg-esp
 ESP_PUBKEY=$STATE/esp-pubkey.gpg
 MANIFEST=$STATE/signed-kernels
 GRUB_MANIFEST=$STATE/signed-grub
-SIG_MANIFEST=$STATE/signed-files
+SIG_CACHE=$STATE/signatures
 DB_CERT=/var/lib/sbctl/keys/db/db.pem
 DB_VAR=/sys/firmware/efi/efivars/db-d719b2cb-3d3a-4596-a3bc-dad00e67656f
 
@@ -92,57 +92,93 @@ gen_key() {
 gpg_sign() {
   rm -rf -- "$2.sig.tmp"
   GNUPGHOME=$1 gpg --batch --yes --quiet --digest-algo SHA256 --detach-sign -o "$2.sig.tmp" "$2"
+  # mv would move it into a directory planted there.
+  [[ -f $2.sig ]] || rm -rf -- "$2.sig"
   mv "$2.sig.tmp" "$2.sig"
 }
 
-# sign_files BOOT ESP ALWAYS: sign $TO_SIGN with the main key, which takes about 25 ms per file.
-# A signature is kept only if the file and its .sig are, byte for byte, the ones we recorded
-# when we made it with the current key. The record lives next to the keys (root only), so
-# nothing on /boot is trusted, and the caller has already checked that each file may be
-# signed: the result is what signing everything again would give. The file ALWAYS, and
-# every file when NIXOS_INSTALL_BOOTLOADER=1 (the recovery procedure), are signed again.
-# So are kernels, initrds and the theme: install-grub.pl deletes their .sig on every run.
-sign_files() {
-  local boot=$1 esp=$2 always=$3 key line path f count=0
-  local -a lines=() files=() record=()
-  local -A made=() hash=()
-  # Change the version when gpg_sign changes, to replace the signatures made before.
-  key="v1 $(sha "$PUBKEY")"
-  if [[ -e $SIG_MANIFEST ]]; then
-    mapfile -t lines <"$SIG_MANIFEST"
-    [[ ${lines[0]:-} == "$key" ]] || lines=()
-  fi
-  for line in "${lines[@]:1}"; do
-    [[ -n $line ]] || continue
-    made[$line]=1
-    path=${line:130}
-    # Other boot partitions (mirroredBoots) keep their records.
-    [[ $path == "$boot"/* || $path == "$esp"/* ]] || record+=("$line")
-  done
+# The signatures that we made are kept in $SIG_CACHE/KIND/ID/HASH-SIGHASH.sig, next to the
+# keys (root only): HASH is the signed content's, SIGHASH the signature's. ID stands for
+# what the signature depends on besides the content (the key, the trusted certificates).
+# Nothing on /boot is trusted: the caller has already checked that each file may be signed,
+# and a .sig that differs from ours is replaced. The result is what signing everything
+# again would give, which takes about 25 ms per file and is what NIXOS_INSTALL_BOOTLOADER=1
+# (the recovery procedure) does.
+declare -A HASH=() CACHED=()
+CACHE=
 
-  for f in "${TO_SIGN[@]}"; do
-    files+=("$f")
+# hash_files FILE...: set HASH[FILE]. Files that cannot be read get no hash, and neither do
+# names with special characters ("\HASH  NAME"): callers treat those as changed.
+hash_files() {
+  local line
+  (($#)) || return 0
+  while IFS= read -r line; do HASH[${line:66}]=${line:0:64}; done < <(sha256sum -- "$@" 2>/dev/null)
+}
+
+# open_cache KIND ID: set CACHE, and CACHED[HASH] to the SIGHASH of each intact signature.
+open_cache() {
+  local d f name
+  CACHE=$SIG_CACHE/$1/$2
+  CACHED=()
+  for d in "$SIG_CACHE/$1"/*; do [[ $d == "$CACHE" ]] || rm -rf -- "$d"; done
+  mkdir -p "$CACHE"
+  [[ ${NIXOS_INSTALL_BOOTLOADER:-} != 1 ]] || return 0
+  hash_files "$CACHE"/*.sig
+  for f in "$CACHE"/*.sig; do
+    name=${f##*/}
+    name=${name%.sig}
+    # A power loss may have left an incomplete file.
+    if [[ ${HASH[$f]:-} == "${name#*-}" ]]; then CACHED[${name%-*}]=${name#*-}; fi
+  done
+}
+
+# sign_cached GNUPGHOME FILE...: give each FILE, already hashed, its signature. Sets SIGNED.
+SIGNED=0
+sign_cached() {
+  local home=$1 f h s
+  local -A used=()
+  local -a copies=()
+  shift
+  SIGNED=0
+  for f in "$@"; do
     # A directory or a FIFO planted there would make every rebuild fail.
-    if [[ -f $f.sig ]]; then files+=("$f.sig"); else rm -rf -- "$f.sig"; fi
+    [[ -f $f.sig ]] || rm -rf -- "$f.sig"
   done
-  # "HASH  PATH", or "\HASH  PATH" for a name with special characters: never kept.
-  while IFS= read -r line; do hash[${line:66}]=${line:0:64}; done < <(sha256sum -- "${files[@]}")
-
-  for f in "${TO_SIGN[@]}"; do
-    line="${hash[$f]:-} ${hash[$f.sig]:-} $f"
-    if [[ $f == "$always" || ${NIXOS_INSTALL_BOOTLOADER:-} == 1 || -z ${hash[$f]:-} || -z ${made[$line]:-} ]]; then
-      gpg_sign "$GNUPGHOME" "$f"
-      count=$((count + 1))
-      line="${hash[$f]:-} $(sha "$f.sig") $f"
+  hash_files "${@/%/.sig}"
+  for f in "$@"; do
+    h=${HASH[$f]:-}
+    s=${CACHED[${h:-none}]:-}
+    if [[ -z $s ]]; then
+      gpg_sign "$home" "$f"
+      SIGNED=$((SIGNED + 1))
+      [[ -n $h ]] || continue
+      s=$(sha "$f.sig")
+      cp "$f.sig" "$CACHE/$h-$s.sig"
+      CACHED[$h]=$s
+    elif [[ ${HASH[$f.sig]:-} != "$s" ]]; then
+      copies+=("$CACHE/$h-$s.sig" "$f.sig")
     fi
-    [[ -z ${hash[$f]:-} ]] || record+=("$line")
+    used[$h-$s]=1
   done
-  # GRUB only knows $PUBKEY: never record signatures made with another key.
-  gpgv --quiet --keyring "$PUBKEY" "$always.sig" "$always" 2>/dev/null ||
+  ((${#copies[@]} == 0)) || printf '%s\0' "${copies[@]}" | xargs -0 -n 2 -P 4 cp --remove-destination --
+  for f in "$CACHE"/*; do
+    h=${f##*/}
+    [[ -n ${used[${h%.sig}]:-} ]] || rm -rf -- "$f"
+  done
+}
+
+# sign_main BOOT CFG: sign CFG and $TO_SIGN with the main key.
+sign_main() {
+  # CFG is always signed, which also checks the key: GRUB only knows $PUBKEY.
+  gpg_sign "$GNUPGHOME" "$2"
+  gpgv --quiet --keyring "$PUBKEY" "$2.sig" "$2" 2>/dev/null ||
     die "the key in $GNUPGHOME does not match $PUBKEY, GRUB would refuse to boot. Restore both from the same backup, or delete $PUBKEY, then rebuild before rebooting."
-  printf '%s\n' "$key" "${record[@]}" >"$SIG_MANIFEST.new"
-  mv "$SIG_MANIFEST.new" "$SIG_MANIFEST"
-  log "signed $count of ${#TO_SIGN[@]} files in $boot"
+  # Change the version when gpg_sign changes, to replace the signatures made before.
+  open_cache main "v1-$(sha "$PUBKEY")"
+  hash_files "${TO_SIGN[@]}"
+  sign_cached "$GNUPGHOME" "${TO_SIGN[@]}"
+  TO_SIGN+=("$2")
+  log "signed $((SIGNED + 1)) of ${#TO_SIGN[@]} files in $1"
 }
 
 # Last 32 bits of the ESP key's fingerprint, the form GRUB's `distrust` takes.
@@ -180,13 +216,6 @@ restore() {
     cp "$1" "$2.tmp"
     mv "$2.tmp" "$2"
   fi
-}
-
-# restore_sign SRC DST: restore DST from SRC and sign it; skipped when SRC does not exist.
-restore_sign() {
-  [[ -e $1 ]] || return 0
-  restore "$1" "$2"
-  TO_SIGN+=("$2")
 }
 
 # sb_sign_if_unsigned_pe FILE NAME: db-sign an unsigned PE image from extraFiles, only if
@@ -251,12 +280,27 @@ collect_kernels() {
 # GRUB modules, fonts and translations must be byte-identical to the GRUB package.
 collect_grub_files() {
   local boot=$1 libdir=$2 share=$3 f lang
+  local -A src=()
   # core.efi, load.cfg and *.sig have no counterpart; GRUB never reads them at runtime.
-  for f in "$boot/grub/${libdir##*/}"/*; do restore_sign "$libdir/${f##*/}" "$f"; done
-  for f in "$boot"/grub/fonts/*.pf2; do restore_sign "$share/${f##*/}" "$f"; done
+  for f in "$boot/grub/${libdir##*/}"/*; do src[$f]=$libdir/${f##*/}; done
+  for f in "$boot"/grub/fonts/*.pf2; do src[$f]=$share/${f##*/}; done
   for f in "$boot"/grub/locale/*.mo; do
     lang=${f##*/}
-    restore_sign "$share/../locale/${lang%.mo}/LC_MESSAGES/grub.mo" "$f"
+    src[$f]=$share/../locale/${lang%.mo}/LC_MESSAGES/grub.mo
+  done
+  for f in "${!src[@]}"; do
+    if [[ ! -e ${src[$f]} ]]; then
+      unset "src[$f]"
+    elif [[ ! -f $f ]]; then
+      # Reading a FIFO planted there would hang.
+      rm -rf -- "$f"
+    fi
+  done
+  # One process for all the files instead of one each.
+  hash_files "${!src[@]}" "${src[@]}"
+  for f in "${!src[@]}"; do
+    [[ -n ${HASH[$f]:-} && ${HASH[$f]} == "${HASH[${src[$f]}]:-}" ]] || restore "${src[$f]}" "$f"
+    TO_SIGN+=("$f")
   done
 }
 
@@ -354,6 +398,33 @@ collect_esp() {
       log "not signing $f: not signed by a certificate in the firmware's db"
     fi
   done < <(find "$esp/EFI" -type f -iname '*.efi' -print0)
+}
+
+# sign_esp ESP: sign the EFI binaries on the ESP with the ESP key.
+sign_esp() {
+  local esp=$1 f
+  local -a found=()
+  local -A main=()
+  [[ -d $esp/EFI ]] || return 0
+  # Files traced to the store (extraFiles under EFI/) keep their main-key signature.
+  for f in "${TO_SIGN[@]}"; do main[$f]=1; done
+  while IFS= read -r -d '' f; do
+    [[ -n ${main[$f]:-} ]] || found+=("$f")
+  done < <(find "$esp/EFI" -type f -iname '*.efi' -print0)
+  # Only trusted binaries are in the cache, and the ID changes with the trusted certificates.
+  # Change the version when esp_trusted or load_db_certs gets stricter, too.
+  open_cache esp "v1-$(cat "$ESP_PUBKEY" "$DB_CERT" "$DB_VAR" 2>/dev/null | sha256sum | cut -d' ' -f1)"
+  hash_files "${found[@]}"
+  load_db_certs
+  for f in "${found[@]}"; do
+    if [[ -n ${CACHED[${HASH[$f]:-none}]:-} ]] || esp_trusted "$f"; then
+      ESP_SIGN+=("$f")
+    else
+      log "not signing $f: not signed by a certificate in the firmware's db"
+    fi
+  done
+  sign_cached "$ESP_GNUPGHOME" "${ESP_SIGN[@]}"
+  log "signed $SIGNED of ${#ESP_SIGN[@]} EFI binaries in $esp"
 }
 
 # The certificates of the firmware's db (yours, and Microsoft's with --microsoft): only
@@ -495,7 +566,7 @@ cmd_sign() {
   keyid=$(esp_keyid)
   sed -i -E "s|^([[:space:]]*)chainloader([[:space:]].*)?\$|\1trust \$prefix/esp-pubkey.gpg\n\1chainloader\2\n\1distrust $keyid|" "$cfg"
   cp "$ESP_PUBKEY" "$boot/grub/esp-pubkey.gpg"
-  TO_SIGN+=("$cfg" "$boot/grub/esp-pubkey.gpg")
+  TO_SIGN+=("$boot/grub/esp-pubkey.gpg")
   # install-grub.pl only rewrites the ones grub.cfg uses; a leftover is not ours.
   # Compare whole names: a planted background.pn is a substring of background.png.
   local used
@@ -518,14 +589,8 @@ cmd_sign() {
     TO_SIGN+=("$esp/$rel")
   done <<<"${GSB_EXTRA_FILES:-}"
 
-  declare -A main
-  for f in "${TO_SIGN[@]}"; do main[$f]=1; done
-  sign_files "$boot" "$esp" "$cfg"
-  collect_esp "$esp"
-  for f in "${ESP_SIGN[@]}"; do
-    # Files traced above (extraFiles under EFI/) keep their main-key signature.
-    [[ -n ${main[$f]:-} ]] || gpg_sign "$ESP_GNUPGHOME" "$f"
-  done
+  sign_main "$boot" "$cfg"
+  sign_esp "$esp"
   prune_sigs "$boot" "$esp"
   cp "$PUBKEY" "$boot/grub/secureboot-pubkey.gpg"
   sync

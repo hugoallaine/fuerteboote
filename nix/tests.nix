@@ -243,6 +243,11 @@ let
         assert m, "no signing report"
         return int(m.group(1)), int(m.group(2))
 
+    def assert_all_signed(output):
+        count, total = signed(output)
+        # Files with the same content share one signature.
+        assert total - 5 <= count <= total, f"only {count} of {total} files were signed"
+
     def assert_all_signatures_valid():
         """gpg accepts every .sig that GRUB may read, with the main key alone."""
         sigs = "find /boot/grub /boot/kernels -name '*.sig'"
@@ -250,6 +255,10 @@ let
             f"gpg --homedir ${gpgHome} --no-tty --status-fd 1 --verify-files $({sigs}) </dev/null 2>/dev/null | grep -c VALIDSIG"
         )
         t.assertEqual(int(good), int(machine.succeed(f"{sigs} | wc -l")))
+        machine.succeed(
+            "for f in /boot/grub/grub.cfg /boot/grub/x86_64-efi/*.mod $(ls -d /boot/kernels/* | grep -v '[.]sig$'); do test -f $f.sig || exit 1; done",
+            "for s in $(find /boot/EFI -name '*.efi.sig'); do gpg --homedir ${gpgEspHome} --verify $s ''${s%.sig} || exit 1; done",
+        )
 
     def next_entry(title):
         machine.succeed(f"grub-editenv /boot/grub/grubenv set next_entry='{title}'")
@@ -478,8 +487,7 @@ lib.mapAttrs mkTest {
           machine.fail("test -e /boot/grub/grubenv.sig")
 
       with subtest("Rebuilding is idempotent"):
-          count, total = signed(machine.succeed("NIXOS_INSTALL_BOOTLOADER=1 /run/current-system/bin/switch-to-configuration boot 2>&1"))
-          t.assertEqual(count, total)
+          assert_all_signed(machine.succeed("NIXOS_INSTALL_BOOTLOADER=1 /run/current-system/bin/switch-to-configuration boot 2>&1"))
           out = rebuild()
           t.assertNotIn("forcing grub-install", out)
 
@@ -574,6 +582,24 @@ lib.mapAttrs mkTest {
       with subtest("ESP binaries are trusted per the firmware db, read at signing time"):
           t.assertIn("CN=Microsoft Windows Production PCA 2011,", out)
           t.assertIn("CN=Microsoft Corporation UEFI CA 2011,", out)
+      with subtest("Signatures of EFI binaries are kept"):
+          machine.succeed(f"cp {bootmgfw}.sig /root/before.sig && echo stale > {bootmgfw}.sig")
+          t.assertIn("signed 0 of", rebuild())
+          machine.succeed(f"cmp /root/before.sig {bootmgfw}.sig")
+      with subtest("They do not outlive a certificate removed from the firmware's db"):
+          vendor = "/boot/EFI/vendor/vendor.efi"
+          db = "/sys/firmware/efi/efivars/db-d719b2cb-3d3a-4596-a3bc-dad00e67656f"
+          machine.succeed(
+              "openssl req -x509 -newkey rsa:2048 -nodes -keyout /root/v.key -out /root/v.pem -days 30 -subj /CN=vendor",
+              f"mkdir -p /boot/EFI/vendor && sbsign --key /root/v.key --cert /root/v.pem --output {vendor} ${shell}",
+              "${pkgs.efitools}/bin/cert-to-efi-sig-list /root/v.pem /root/v.esl",
+              f"cat {db} /root/v.esl > /root/db && mount --bind /root/db {db}",
+          )
+          rebuild()
+          machine.succeed(f"test -e {vendor}.sig && umount {db}")
+          t.assertIn(f"not signing {vendor}", rebuild())
+          machine.fail(f"test -e {vendor}.sig")
+          machine.succeed("rm -r /boot/EFI/vendor")
       with subtest("Other Linux bootloaders on the ESP get a chainload entry"):
           t.assertIn("menuentry --unrestricted 'otherlinux' --class os {", cfg)
           t.assertIn("chainloader /EFI/otherlinux/shimx64.efi", cfg)
@@ -718,18 +744,21 @@ lib.mapAttrs mkTest {
 
       with subtest("A signature that is not exactly ours is replaced, the others are kept"):
           count, total = signed(rebuild())
-          # install-grub.pl deletes the .sig of kernels and initrds; grub.cfg is always signed.
-          kernels = int(machine.succeed("ls /boot/kernels | grep -vc '[.]sig$'"))
-          t.assertEqual(count, kernels + 1)
+          # Only grub.cfg: the .sig that install-grub.pl deletes (kernels, initrds) are copied back.
+          t.assertEqual(count, 1)
           t.assertGreater(total, 300)
           mods = "/boot/grub/x86_64-efi"
-          record = "/var/lib/fuerteboote/signed-files"
+          cache = "/var/lib/fuerteboote/signatures/main/v1-*"
+          cached = f"ls {cache}/$(sha256sum < {mods}/%s.mod | cut -d' ' -f1)-*.sig"
           machine.succeed(
               f"echo garbage >> {mods}/ext2.mod.sig",
               f"rm {mods}/ntfs.mod.sig && mkdir -p {mods}/ntfs.mod.sig/x {mods}/ntfs.mod.sig.tmp",
-              # As if the file had changed since it was signed (a GRUB update).
-              f"grep -q '/gzio.mod$' {record} && sed -i -E '/[/]gzio.mod$/ s/^.{{64}}/{'0' * 64}/' {record}",
-              f"echo >> {record}",
+              # Signatures damaged in the cache too, as after a power loss.
+              f"echo garbage | tee -a {mods}/gzio.mod.sig >> $({cached % 'gzio'})",
+              f": | tee {mods}/part_gpt.mod.sig > $({cached % 'part_gpt'})",
+              f"mkdir $(echo {cache})/junk",
+              "rm /boot/grub/grub.cfg.sig && mkdir -p /boot/grub/grub.cfg.sig/x",
+              f"rm {mods}/hfs.mod && mkdir -p {mods}/hfs.mod/x",
               f"cp {mods}/fat.mod.sig {mods}/btrfs.mod.sig",
               f"GNUPGHOME=${gpgEspHome} gpg --batch --yes --detach-sign -o {mods}/xfs.mod.sig {mods}/xfs.mod",
               f"rm {mods}/lvm.mod.sig",
@@ -740,7 +769,8 @@ lib.mapAttrs mkTest {
           )
           out = rebuild()
           t.assertIn("zfs.mod, restoring it", out)
-          t.assertEqual(signed(out), (count + 8, total))
+          t.assertEqual(signed(out), (3, total))
+          machine.fail(f"test -e {cache}/junk")
           assert_all_signatures_valid()
 
       # GRUB accepts the signatures that were kept.
@@ -787,14 +817,17 @@ lib.mapAttrs mkTest {
   key-rotation = {
     testScript = ''
       boot()
+      # An EFI binary that stays the same, with a signature of the old ESP key.
+      machine.succeed("mkdir -p /boot/EFI/other && cp /boot/EFI/NixOS-boot/grubx64.efi /boot/EFI/other/other.efi")
+      rebuild()
+      assert_all_signatures_valid()
       old = machine.succeed("sha256sum /boot/grub/secureboot-pubkey.gpg")
       machine.succeed("rm /var/lib/fuerteboote/esp-pubkey.gpg")
       out = rebuild()
       t.assertIn("forcing grub-install", out)
       t.assertNotEqual(old, machine.succeed("sha256sum /boot/grub/secureboot-pubkey.gpg"))
       # No signature of the old key is kept.
-      count, total = signed(out)
-      t.assertEqual(count, total)
+      assert_all_signed(out)
       assert_all_signatures_valid()
       reboot()
       assert_secure_boot("1")
@@ -815,7 +848,9 @@ lib.mapAttrs mkTest {
       with subtest("Warn before rebooting when the db key is not enrolled"):
           t.assertNotIn(not_enrolled, machine.succeed("fuerteboote check-enrolled 2>&1"))
           machine.succeed("mv /var/lib/sbctl /root/sbctl-enrolled && sbctl create-keys")
+          machine.succeed("mkdir -p /boot/EFI/old && cp /root/grub-old-key.efi /boot/EFI/old/old.efi")
           t.assertIn(not_enrolled, rebuild())
+          machine.succeed("test -e /boot/EFI/old/old.efi.sig")
           machine.succeed("rm -rf /var/lib/sbctl && mv /root/sbctl-enrolled /var/lib/sbctl")
           t.assertNotIn(not_enrolled, machine.succeed("fuerteboote check-enrolled 2>&1"))
 
@@ -824,7 +859,9 @@ lib.mapAttrs mkTest {
       t.assertNotEqual(old, machine.succeed("cat ${dbCert}"))
       # rotate-keys backs the old private keys up there.
       machine.succeed("rm -rf /var/tmp/sbctl")
-      rebuild()
+      # The signature kept for an EFI binary does not outlive the trust in its certificate.
+      t.assertIn("not signing /boot/EFI/old/old.efi", rebuild())
+      machine.fail("test -e /boot/EFI/old/old.efi.sig")
       machine.succeed(f"sbverify --cert ${dbCert} {grub}")
       machine.succeed("for k in /boot/kernels/*-bzImage; do sbverify --cert ${dbCert} $k; done")
       reboot()
