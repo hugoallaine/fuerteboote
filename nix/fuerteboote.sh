@@ -242,19 +242,22 @@ filter_os_prober() {
   mapfile -t lines <"$cfg"
   # install-grub.pl's own config ends with its "All configurations"/"Profile" submenus;
   # os-prober never emits a line starting with `submenu "` (it single-quotes titles).
-  for i in "${!lines[@]}"; do
-    if [[ ${lines[i]} == 'submenu "'* ]]; then start=$i; fi
-  done
-  ((start >= 0)) || die "cannot find the NixOS submenus in $cfg"
-  for ((i = start; i < ${#lines[@]}; i++)); do
+  # Only top-level submenus count: generations with specialisations have nested ones.
+  for ((i = 0; i < ${#lines[@]}; i++)); do
+    if ((start < 0)); then
+      [[ ${lines[i]} == 'submenu "'* ]] || continue
+      start=$i
+      depth=0
+    fi
     if [[ ${lines[i]} =~ \{[[:space:]]*$ ]]; then depth=$((depth + 1)); fi
     if [[ ${lines[i]} =~ ^[[:space:]]*\}[[:space:]]*$ ]]; then depth=$((depth - 1)); fi
     if ((depth == 0)); then
       end=$i
-      break
+      start=-1
     fi
   done
-  ((end >= 0)) || die "unterminated submenu in $cfg"
+  ((start < 0)) || die "unterminated submenu in $cfg"
+  ((end >= 0)) || die "cannot find the NixOS submenus in $cfg"
   ((end + 1 < ${#lines[@]})) || return 0
 
   out=("${lines[@]:0:end+1}")
@@ -306,7 +309,15 @@ collect_esp() {
 # sign, the firmware already boots in place of our GRUB image.
 DB_CERTS=()
 CA_DIR=
-trap 'rm -rf "$CA_DIR"' EXIT
+cleanup() {
+  local h
+  rm -rf "$CA_DIR"
+  # Signing starts agents that keep the keys in memory and delay the next shutdown by 90 s.
+  for h in "$GNUPGHOME" "$ESP_GNUPGHOME"; do
+    [[ ! -d $h ]] || gpgconf --homedir "$h" --kill all >/dev/null 2>&1 || true
+  done
+}
+trap cleanup EXIT
 load_db_certs() {
   local c subj
   [[ -e $DB_VAR && -z $CA_DIR ]] || return 0
